@@ -154,3 +154,9 @@ class RecoverTask(Mutation):
 
 class UploadImage(Mutation):
     dataUrl: str = Field(max_length=2900000)
+
+
+class AssistantChat(Mutation):
+    projectId: str = Field(min_length=1, max_length=80)
+    threadId: str = Field(pattern=r"^[a-zA-Z0-9_-]{16,80}$")
+    message: str = Field(min_length=1, max_length=12000)

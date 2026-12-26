@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Check, Layers3, Plus } from 'lucide-react';
 import { imageRoleLabels } from './domain';
 import type { CanvasNode, ImageRole } from './domain';
+import { useApi } from './app-runtime';
 
 const roles: ImageRole[] = ['first_frame', 'last_frame', 'character', 'background', 'style'];
 
@@ -12,6 +13,7 @@ export function ReferencePicker({ images, references, limit, onApply, onNew }: {
   onApply: (ids: string[]) => void;
   onNew: () => void;
 }) {
+  const { url } = useApi();
   const [selected, setSelected] = useState<string[]>([]);
   const linked = new Set(references.map(node => node.id));
   const available = Math.max(0, limit - references.length);
@@ -34,7 +36,7 @@ export function ReferencePicker({ images, references, limit, onApply, onNew }: {
                 <input type="checkbox" checked={checked} disabled={used || !node.imageId || (!checked && pending.length >= available)}
                   onChange={() => setSelected(current => checked ? current.filter(id => id !== node.id) : [...current, node.id])}
                   aria-label={node.title || imageRoleLabels[role]} />
-                <span className="picker-image">{node.imageId ? <img src={'/api/images/' + node.imageId} alt="" loading="lazy" /> : <Layers3 size={22} />}
+                <span className="picker-image">{node.imageId ? <img src={url('/api/images/' + node.imageId)} alt="" loading="lazy" /> : <Layers3 size={22} />}
                   {checked && <span className="picker-check">{used ? <Check size={12} /> : references.length + index + 1}</span>}
                 </span>
                 <span className="picker-label"><strong title={node.title}>{node.title || imageRoleLabels[role]}</strong>

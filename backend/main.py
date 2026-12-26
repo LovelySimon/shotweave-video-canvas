@@ -4,18 +4,20 @@ import asyncio
 import json
 import time
 import uuid
+import re
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import Settings
+from . import assistant
 from .exports import ExportWorker, public_export
-from .models import CreateExport, CreateProject, Generate, Graph, Mutation, RecoverTask, SaveProject, UploadImage
+from .models import AssistantChat, CreateExport, CreateProject, Generate, Graph, Mutation, RecoverTask, SaveProject, UploadImage
 from .images import decode_reference, extract_last_frame_png, public_image
 from .provider import LEGACY_H3_MODELS, LEGACY_H3_RESOLUTIONS, Provider, default_model_options, model_protocol
 from .store import Conflict, Store
@@ -50,6 +52,7 @@ def create_app(settings: Settings | None = None, transport=None):
 
     app = FastAPI(title="镜织 ShotWeave · 视频画布", lifespan=lifespan)
     app.state.store, app.state.settings = store, settings
+    assistant_in_flight: set[str] = set()
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
 
     @app.middleware("http")
@@ -73,6 +76,7 @@ def create_app(settings: Settings | None = None, transport=None):
         response.headers["Referrer-Policy"] = "no-referrer"
         if request.url.path.startswith("/api"):
             response.headers["Cache-Control"] = "no-store"
+            response.headers["X-ShotWeave-API"] = "1"
         return response
 
     @app.exception_handler(Conflict)
@@ -95,6 +99,48 @@ def create_app(settings: Settings | None = None, transport=None):
                 "modelsSource": catalog["source"],
                 "modelsError": catalog.get("error"),
                 "parameters": settings.parameters}
+
+    @app.get("/api/assistant/status")
+    def assistant_status():
+        return assistant.public_status(settings)
+
+    @app.get("/api/assistant/messages")
+    def assistant_messages(projectId: str, threadId: str):
+        project_or_404(projectId)
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{16,80}", threadId):
+            raise HTTPException(422, "对话标识无效")
+        return assistant.messages(store, projectId, threadId)
+
+    @app.post("/api/assistant/chat")
+    async def assistant_chat(body: AssistantChat, request: Request):
+        project_or_404(body.projectId)
+        status = assistant.public_status(settings)
+        if not status["configured"]:
+            raise HTTPException(503, status["reason"] or "画布助手未配置")
+        if body.threadId in assistant_in_flight:
+            raise HTTPException(409, "此对话正在处理上一条请求，请等待完成或先停止。")
+        assistant.ensure_thread(store, body.projectId, body.threadId)
+        assistant_in_flight.add(body.threadId)
+        try:
+            assistant.add_message(store, body.threadId, body.projectId, "user", body.message)
+        except BaseException:
+            assistant_in_flight.discard(body.threadId)
+            raise
+        api_base_url = str(request.base_url).rstrip("/")
+
+        async def events():
+            try:
+                async for event in assistant.stream_assistant(
+                    settings=settings, store=store, project_id=body.projectId, thread_id=body.threadId,
+                    message=body.message, api_base_url=api_base_url,
+                ):
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            finally:
+                assistant_in_flight.discard(body.threadId)
+
+        return StreamingResponse(events(), media_type="text/event-stream", headers={
+            "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
+        })
 
     @app.get("/api/models")
     async def list_models(refresh: bool = False):

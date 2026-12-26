@@ -1,0 +1,23 @@
+{
+  "name": "@shotweave/dsh-canvas",
+  "version": "0.3.1",
+  "private": true,
+  "description": "Optional ShotWeave canvas integration for DeepSeek Harness with automatic local backend lifecycle and an in-canvas Pi assistant.",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "dsh": "^0.3.0-rc.4" },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./dist/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "bridge.js", "backend.js", "dist/client.js", "dist/LICENSE", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar", "@deepseek-ai/dsh-client-locale"]
+    }
+  }
+}

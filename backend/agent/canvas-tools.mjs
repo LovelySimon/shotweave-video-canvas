@@ -1,0 +1,295 @@
+import { randomUUID } from 'node:crypto';
+import { Type } from 'typebox';
+
+export const TOOL_LABELS = {
+  canvas_read: '读取画布',
+  canvas_options: '查看视频模型参数',
+  canvas_add_node: '新增节点',
+  canvas_update_node: '修改节点',
+  canvas_delete_node: '删除节点',
+  canvas_connect: '连接节点',
+  canvas_disconnect: '断开连线',
+  canvas_set_project: '修改项目设定',
+};
+
+export const TOOL_NAMES = Object.keys(TOOL_LABELS);
+const nodeKinds = ['scene', 'text', 'note', 'image'];
+const imageRoles = ['character', 'background', 'style', 'first_frame', 'last_frame'];
+const optionalText = Type.Optional(Type.String());
+const optionalNumber = Type.Optional(Type.Number());
+const nullableText = Type.Optional(Type.Union([Type.String(), Type.Null()]));
+const nullableNumber = Type.Optional(Type.Union([Type.Number(), Type.Null()]));
+const optionalKind = Type.Optional(Type.Union(nodeKinds.map(kind => Type.Literal(kind))));
+const optionalRole = Type.Optional(Type.Union([...imageRoles.map(role => Type.Literal(role)), Type.Null()]));
+
+function nodeIsValidKind(kind) {
+  return nodeKinds.includes(kind);
+}
+
+function autoPosition(graph, kind) {
+  const scenes = graph.nodes.filter(node => node.kind === 'scene');
+  if (kind === 'scene') {
+    const maxX = graph.nodes.length ? Math.max(...graph.nodes.map(node => node.x)) : -420;
+    return { x: maxX + 420, y: scenes[0]?.y ?? 0 };
+  }
+  const anchor = scenes[0] ?? graph.nodes[0] ?? { x: 0, y: 280 };
+  let x = anchor.x;
+  let y = (graph.nodes.length ? Math.min(...graph.nodes.map(node => node.y)) : anchor.y) - 280;
+  while (graph.nodes.some(node => Math.abs(node.x - x) < 300 && Math.abs(node.y - y) < 220)) x += 340;
+  return { x, y };
+}
+
+export function createCanvasTools({ apiBaseUrl, projectId }) {
+  const base = String(apiBaseUrl).replace(/\/+$/, '');
+  const projectUrl = `${base}/api/projects/${encodeURIComponent(projectId)}`;
+
+  async function request(url, options = {}) {
+    const response = await fetch(url, options);
+    let data;
+    try { data = await response.json(); } catch { data = undefined; }
+    if (!response.ok) {
+      const reason = typeof data?.detail === 'string' ? data.detail : `HTTP ${response.status}`;
+      throw new Error(reason);
+    }
+    return data;
+  }
+
+  async function readProject(signal) {
+    return request(projectUrl, { headers: { accept: 'application/json' }, signal });
+  }
+
+  async function mutateGraph(signal, mutate) {
+    const current = await readProject(signal);
+    const graph = current.graph;
+    const outcome = await mutate(graph) ?? {};
+    const saved = await request(projectUrl, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: randomUUID(), revision: current.revision, graph }),
+      signal,
+    });
+    return { projectId, revision: saved.revision, updatedAt: saved.updatedAt, ...outcome };
+  }
+
+  function requireNode(graph, nodeId) {
+    const node = graph.nodes.find(item => item.id === nodeId);
+    if (!node) throw new Error(`找不到节点 ${nodeId}；请先用 canvas_read 查看当前节点 ID`);
+    return node;
+  }
+
+  function readSuccess(value) {
+    return { content: [{ type: 'text', text: JSON.stringify(value) }], details: { changed: false } };
+  }
+
+  function mutationSuccess(summary, value) {
+    return {
+      content: [{ type: 'text', text: JSON.stringify({ summary, ...value }) }],
+      details: { changed: true, revision: value.revision },
+    };
+  }
+
+  const tools = [
+    {
+      name: 'canvas_read', label: '读取画布', description: '读取当前项目的完整画布、节点 ID、连线、revision 和所有输入文本。修改前先调用；其他项目不可见。',
+      promptSnippet: 'canvas_read：读取当前项目最新画布与 revision',
+      parameters: Type.Object({}),
+      async execute(_toolCallId, _params, signal) {
+        const project = await readProject(signal);
+        return readSuccess({ projectId, revision: project.revision, updatedAt: project.updatedAt, graph: project.graph });
+      },
+    },
+    {
+      name: 'canvas_options', label: '查看视频模型参数', description: '读取画布当前可用的视频模型目录、分辨率、时长范围、画幅和默认参数，用于选择符合规格的镜头参数。不会提交任务或计费。',
+      promptSnippet: 'canvas_options：查看可用视频模型与参数范围',
+      parameters: Type.Object({}),
+      async execute(_toolCallId, _params, signal) {
+        const config = await request(`${base}/api/config`, { headers: { accept: 'application/json' }, signal });
+        return readSuccess({
+          mode: config.mode, durationRange: config.durationRange, parameters: config.parameters,
+          models: (config.modelOptions || []).map(model => ({
+            model: model.model, displayName: model.displayName, resolution: model.resolution,
+            resolutions: model.resolutions, durations: model.durations, aspectRatios: model.aspectRatios,
+            imageInputMode: model.imageInputMode, supportsFirstFrame: model.supportsFirstFrame,
+            supportsLastFrame: model.supportsLastFrame, maxReferenceImages: model.maxReferenceImages,
+            pricing: model.pricing,
+          })),
+        });
+      },
+    },
+    {
+      name: 'canvas_add_node', label: '新增节点',
+      description: '新增一个节点。kind=scene 是视频镜头（可带 prompt/title/模型参数），text 是可被镜头引用的共享设定，image 是参考图卡，note 是备注。未填 x/y 时自动放置。新增镜头若没有 sequenceStart 会成为播放起点。返回新节点 ID 和最新 revision。',
+      promptSnippet: 'canvas_add_node：新增镜头、共享文本、参考图或备注',
+      promptGuidelines: ['新增节点后如需顺序播放，再用 canvas_connect 连接；不要假设已有镜头自动相连。'],
+      parameters: Type.Object({
+        kind: Type.Union(nodeKinds.map(kind => Type.Literal(kind))),
+        title: optionalText, prompt: optionalText,
+        x: optionalNumber, y: optionalNumber,
+        duration: Type.Optional(Type.Union([Type.Integer(), Type.Null()])),
+        model: nullableText, resolution: nullableText, aspectRatio: nullableText,
+        imageRole: optionalRole,
+      }),
+      async execute(_toolCallId, params, signal) {
+        if (!nodeIsValidKind(params.kind)) throw new Error('kind 必须是 scene、text、image 或 note');
+        if (params.kind !== 'scene' && [params.duration, params.model, params.resolution, params.aspectRatio].some(value => value !== undefined && value !== null)) {
+          throw new Error('只有 scene 镜头可以设置 duration、model、resolution 或 aspectRatio');
+        }
+        if (params.kind !== 'image' && params.imageRole !== undefined && params.imageRole !== null) {
+          throw new Error('imageRole 只能用于 image 参考图节点');
+        }
+        return mutateGraph(signal, graph => {
+          if (graph.nodes.length >= 150) throw new Error('画布已达到 150 个节点的上限');
+          const position = autoPosition(graph, params.kind);
+          const kind = params.kind;
+          const count = graph.nodes.filter(node => node.kind === kind).length + 1;
+          const defaultTitle = kind === 'scene' ? `镜头 ${String(count).padStart(2, '0')}` : kind === 'text' ? '共享设定' : kind === 'image' ? '新的参考图' : '创作备注';
+          const node = {
+            id: randomUUID(), kind, title: (params.title || defaultTitle).slice(0, 120), prompt: (params.prompt || '').slice(0, 12000),
+            x: params.x ?? position.x, y: params.y ?? position.y,
+          };
+          if (kind === 'scene') {
+            for (const field of ['duration', 'model', 'resolution', 'aspectRatio']) {
+              if (params[field] !== undefined) node[field] = params[field];
+            }
+          }
+          if (kind === 'image' && params.imageRole != null) node.imageRole = params.imageRole;
+          graph.nodes.push(node);
+          if (kind === 'scene' && !graph.sequenceStart) graph.sequenceStart = node.id;
+          return { node, nodeCount: graph.nodes.length };
+        }).then(result => mutationSuccess(`已新增${result.node.kind === 'scene' ? '镜头' : '节点'}「${result.node.title}」`, result));
+      },
+    },
+    {
+      name: 'canvas_update_node', label: '修改节点',
+      description: '按节点 ID 修改一个节点的标题、提示词、位置或参数。只提供要修改的字段；传 null 可清除可空参数（如 duration、model、resolution、aspectRatio、imageRole）。镜头才可设置 duration/model/resolution/aspectRatio；image 才可设置 imageRole。',
+      promptSnippet: 'canvas_update_node：按 ID 修改一个节点的文本或参数',
+      parameters: Type.Object({
+        nodeId: Type.String(), title: optionalText, prompt: optionalText,
+        x: optionalNumber, y: optionalNumber,
+        duration: nullableNumber, model: nullableText, resolution: nullableText, aspectRatio: nullableText, imageRole: optionalRole,
+      }),
+      async execute(_toolCallId, params, signal) {
+        return mutateGraph(signal, graph => {
+          const node = requireNode(graph, params.nodeId);
+          const sceneOnly = ['duration', 'model', 'resolution', 'aspectRatio'];
+          if (sceneOnly.some(field => params[field] !== undefined) && node.kind !== 'scene') throw new Error('只有 scene 镜头可以设置 duration、model、resolution 或 aspectRatio');
+          if (params.imageRole !== undefined && node.kind !== 'image') throw new Error('imageRole 只能用于 image 参考图节点');
+          const changed = [];
+          for (const field of ['title', 'prompt', 'x', 'y', 'duration', 'model', 'resolution', 'aspectRatio', 'imageRole']) {
+            if (params[field] === undefined) continue;
+            node[field] = params[field];
+            changed.push(field);
+          }
+          if (!changed.length) throw new Error('没有提供要修改的字段');
+          return { node, changedFields: changed };
+        }).then(result => mutationSuccess(`已修改节点「${result.node.title}」的 ${result.changedFields.join('、')}`, result));
+      },
+    },
+    {
+      name: 'canvas_delete_node', label: '删除节点',
+      description: '按节点 ID 删除一个节点，并同步移除与它相连的连线、选用版本引用；历史生成版本、成片和素材不会删除。只应在用户明确要求移除节点时使用。',
+      promptSnippet: 'canvas_delete_node：按 ID 删除节点及其连线（保留历史成片）',
+      parameters: Type.Object({ nodeId: Type.String() }),
+      async execute(_toolCallId, params, signal) {
+        return mutateGraph(signal, graph => {
+          const node = requireNode(graph, params.nodeId);
+          const edges = graph.edges.filter(edge => edge.source === node.id || edge.target === node.id);
+          graph.nodes = graph.nodes.filter(item => item.id !== node.id);
+          graph.edges = graph.edges.filter(edge => edge.source !== node.id && edge.target !== node.id);
+          delete graph.selectedVersions[node.id];
+          if (graph.sequenceStart === node.id) graph.sequenceStart = graph.nodes.find(item => item.kind === 'scene')?.id ?? null;
+          return { removedNode: node, removedEdgeIds: edges.map(edge => edge.id), nodeCount: graph.nodes.length };
+        }).then(result => mutationSuccess(`已删除节点「${result.removedNode.title}」及其 ${result.removedEdgeIds.length} 条连线`, result));
+      },
+    },
+    {
+      name: 'canvas_connect', label: '连接节点',
+      description: '创建一条连线。kind=sequence：scene→scene 的播放顺序，每个镜头最多一个前序和后继，不能分叉、汇合或成环。kind=text：共享文本 text→scene 引用。kind=image：参考图 image→scene 引用。order 是引用顺序（越小越靠前）；不填时图片/文本连接追加在末尾。',
+      promptSnippet: 'canvas_connect：连接播放顺序、共享文本或参考图',
+      parameters: Type.Object({
+        sourceId: Type.String(), targetId: Type.String(),
+        kind: Type.Union([Type.Literal('sequence'), Type.Literal('text'), Type.Literal('image')]),
+        order: Type.Optional(Type.Integer()),
+      }),
+      async execute(_toolCallId, params, signal) {
+        return mutateGraph(signal, graph => {
+          const source = requireNode(graph, params.sourceId);
+          const target = requireNode(graph, params.targetId);
+          if (source.id === target.id) throw new Error('不能连接节点自身');
+          if (params.kind === 'sequence') {
+            if (source.kind !== 'scene' || target.kind !== 'scene') throw new Error('顺序线只能连接两个 scene 镜头');
+            if (graph.edges.some(edge => edge.kind === 'sequence' && edge.source === source.id)) throw new Error('源镜头已有后继；请先用 canvas_disconnect 断开旧顺序线，避免分叉');
+            if (graph.edges.some(edge => edge.kind === 'sequence' && edge.target === target.id)) throw new Error('目标镜头已有前序；请先用 canvas_disconnect 断开旧顺序线，避免汇合');
+          } else if (params.kind === 'text') {
+            if (source.kind !== 'text' || target.kind !== 'scene') throw new Error('文本引用必须从 text 共享文本指向 scene 镜头');
+          } else {
+            if (source.kind !== 'image' || target.kind !== 'scene') throw new Error('图片引用必须从 image 参考图指向 scene 镜头');
+          }
+          if (graph.edges.some(edge => edge.kind === params.kind && edge.source === source.id && edge.target === target.id)) throw new Error('这两个节点之间已有同类型连线');
+          if (graph.edges.length >= 600) throw new Error('画布已达到 600 条连线上限');
+          let order = params.order;
+          if (order == null) {
+            order = params.kind === 'sequence' ? 0 : Math.max(-1, ...graph.edges.filter(edge => edge.kind === params.kind && edge.target === target.id).map(edge => edge.order)) + 1;
+          }
+          const edge = { id: randomUUID(), source: source.id, target: target.id, kind: params.kind, order };
+          graph.edges.push(edge);
+          // Follow the new sequence to the first predecessor and keep a valid default chain.
+          if (params.kind === 'sequence' && !graph.sequenceStart) {
+            let root = source;
+            const incoming = new Map(graph.edges.filter(item => item.kind === 'sequence').map(item => [item.target, item.source]));
+            while (incoming.has(root.id)) root = graph.nodes.find(item => item.id === incoming.get(root.id)) ?? root;
+            graph.sequenceStart = root.id;
+          }
+          return { edge, edgeCount: graph.edges.length, sourceTitle: source.title, targetTitle: target.title };
+        }).then(result => mutationSuccess(`已连接「${result.sourceTitle}」→「${result.targetTitle}」`, result));
+      },
+    },
+    {
+      name: 'canvas_disconnect', label: '断开连线', description: '断开一条连线。传 edgeId，或传 sourceId + targetId + kind。不会删除节点或历史成片。',
+      promptSnippet: 'canvas_disconnect：按 edgeId 或端点断开连线',
+      parameters: Type.Object({
+        edgeId: optionalText, sourceId: optionalText, targetId: optionalText,
+        kind: Type.Optional(Type.Union([Type.Literal('sequence'), Type.Literal('text'), Type.Literal('image')])),
+      }),
+      async execute(_toolCallId, params, signal) {
+        if (!params.edgeId && !(params.sourceId && params.targetId && params.kind)) throw new Error('请提供 edgeId，或同时提供 sourceId、targetId、kind');
+        return mutateGraph(signal, graph => {
+          const edge = graph.edges.find(item => params.edgeId ? item.id === params.edgeId : item.source === params.sourceId && item.target === params.targetId && item.kind === params.kind);
+          if (!edge) throw new Error('找不到匹配的连线；请先用 canvas_read 查看当前 edgeId');
+          graph.edges = graph.edges.filter(item => item.id !== edge.id);
+          return { removedEdge: edge, edgeCount: graph.edges.length };
+        }).then(result => mutationSuccess('已断开一条连线', result));
+      },
+    },
+    {
+      name: 'canvas_set_project', label: '修改项目设定', description: '修改项目标题或通用设定 brief（brief 会拼在全部镜头最终提示词前面）。只填需要改的字段，不会修改镜头或触发视频生成。',
+      promptSnippet: 'canvas_set_project：修改项目名称或通用设定 brief',
+      parameters: Type.Object({ title: optionalText, brief: optionalText }),
+      async execute(_toolCallId, params, signal) {
+        if (params.title === undefined && params.brief === undefined) throw new Error('请提供 title 或 brief');
+        if (params.title !== undefined && !params.title.trim()) throw new Error('项目标题不能为空');
+        if (params.title !== undefined && params.title.length > 120) throw new Error('项目标题不能超过 120 字符');
+        if (params.brief !== undefined && params.brief.length > 12000) throw new Error('通用设定不能超过 12000 字符');
+        return mutateGraph(signal, graph => {
+          if (params.title !== undefined) graph.title = params.title;
+          if (params.brief !== undefined) graph.brief = params.brief;
+          return { title: graph.title, brief: graph.brief };
+        }).then(result => mutationSuccess('已更新项目设定', result));
+      },
+    },
+  ];
+
+  // Tool labels belong to the runner's progress stream. This closure keeps
+  // validation and mutation in one place rather than duplicating it in Python.
+  for (const tool of tools) {
+    const inner = tool.execute;
+    tool.execute = async (...args) => {
+      try { return await inner(...args); }
+      catch (error) {
+        if (error?.name === 'AbortError') throw error;
+        throw new Error(String(error?.message || error).slice(0, 2000));
+      }
+    };
+  }
+  return tools;
+}

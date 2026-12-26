@@ -11,7 +11,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $projectRoot 'dist\index.html'))) {
 $configPath = Join-Path $projectRoot '.env'
 if (Test-Path -LiteralPath $configPath) {
     foreach ($line in Get-Content -LiteralPath $configPath -Encoding utf8) {
-        if ($line -match '^\s*(VIDEO_[A-Z_]+)\s*=(.*)$') {
+        if ($line -match '^\s*((?:VIDEO|CANVAS_AGENT)_[A-Z_]+)\s*=(.*)$') {
             $settingName = $Matches[1]
             $settingValue = $Matches[2].Trim()
             if (($settingValue.StartsWith('"') -and $settingValue.EndsWith('"')) -or ($settingValue.StartsWith("'") -and $settingValue.EndsWith("'"))) {

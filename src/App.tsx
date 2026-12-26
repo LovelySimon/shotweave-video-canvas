@@ -1,16 +1,18 @@
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import { applyNodeChanges, ReactFlow, Background, BackgroundVariant, Controls, Handle, MarkerType, MiniMap, Position, ReactFlowProvider, useReactFlow } from '@xyflow/react';
 import type { Connection, Node, NodeChange, NodeProps, ReactFlowProps } from '@xyflow/react';
-import { ArrowDownToLine, ArrowLeft, ArrowLeftRight, ArrowRight, Check, ChevronDown, CircleHelp, Clapperboard, Copy, Download, Film, FolderOpen, Layers3, Link2, LoaderCircle, Maximize, MoreHorizontal, MousePointer2, Play, Plus, Redo2, RefreshCw, Save, Scissors, Settings2, StickyNote, Text, Trash2, Undo2, Upload, X } from 'lucide-react';
+import { ArrowDownToLine, ArrowLeft, ArrowLeftRight, ArrowRight, Check, ChevronDown, CircleHelp, Clapperboard, Copy, Download, Film, FolderOpen, Layers3, Link2, LoaderCircle, Maximize, MoreHorizontal, MousePointer2, Play, Plus, Redo2, RefreshCw, Save, Scissors, Settings2, Sparkles, StickyNote, Text, Trash2, Undo2, Upload, X } from 'lucide-react';
 import { appendImageReferences, clone, copyNodes, edgeError, estimateSceneCost, finalPrompt, findPricingTier, formatMoney, id, imageReferences, imageRoleLabels, labels, moveSequenceClip, removeNodes, resolutionPixelSpec, resolutionTag, sceneAspectRatio, sceneDuration, sceneModel, seedGraph, sequences, stable, terminal } from './domain';
 import type { CanvasEdge, CanvasNode, Config, FilmExport, Graph, ImageRole, ModelOption, ModelsCatalog, ReferenceImage, Kind, Project, ProjectSummary, Run, SceneModel } from './domain';
-import { ApiError, draftKey, get, mutate, pendingRequests, putLocal, readLocal } from './api';
+import { ApiError, standaloneApi } from './api';
 import type { Draft, Pending } from './api';
+import { ApiContext, useApi } from './app-runtime';
 import { ImeInput, ImeTextarea } from './ImeTextField';
 import { ReferencePicker } from './ReferencePicker';
 import { SequenceTrack } from './SequenceTrack';
 import type { SequenceClip } from './SequenceTrack';
+import { CanvasAssistant } from './CanvasAssistant';
 
 type FlowNode = Node<{ item: CanvasNode }, Kind>;
 const DEFAULT_PARAMETERS = { model: 'minimax-h3-2K', resolution: '2K', duration: 10, ratio: '16:9' };
@@ -25,6 +27,7 @@ function IconButton({ title, children, ...props }: React.ButtonHTMLAttributes<HT
 function Status({ run }: { run?: Run }) { return <span className={`status status-${run?.status || 'draft'}`}>{run && !terminal.has(run.status) && <LoaderCircle size={11} className="spin" />}{run ? labels[run.status] || run.status : '草稿'}</span>; }
 
 function SceneNode({ data, selected }: NodeProps<FlowNode>) {
+  const { url } = useApi();
   const { graph, runs, config, modelOptions, patch, setDuration, setModel, setResolution, setAspectRatio, focus, generate, toggle, extractLastFrame, lastFrameBusy, pickReferences } = useEditor(), node = data.item;
   const parameters = config?.parameters || DEFAULT_PARAMETERS;
   const modelInfo = sceneModel(node, parameters.model, parameters.resolution, modelOptions);
@@ -54,7 +57,7 @@ function SceneNode({ data, selected }: NodeProps<FlowNode>) {
     <header className="node-header"><div className="node-index"><label className="node-select nodrag nopan" onClick={e => e.stopPropagation()}><input type="checkbox" checked={!!selected} aria-label={`选择镜头 ${node.title}`} onChange={() => toggle(node.id)} /></label><Film size={13} /><span>SHOT {String(index + 1).padStart(2, '0')}</span></div><Status run={latest} /></header>
     <ImeInput className="node-title nodrag nopan" aria-label="镜头标题" value={node.title} maxLength={120} onValueChange={value => patch(node.id, 'title', value)} />
     <div className={`scene-preview landscape-${index % 3} nodrag nopan`}>
-      {chosen?.assetUrl ? <><video src={chosen.assetUrl} poster={chosen.posterUrl || undefined} controls preload="metadata" aria-label={`${node.title} 视频预览`} /><span className="preview-version">v{chosen.version}{chosen.mode === 'demo' ? ' / 本地示意' : ''}</span></> : <><div className="landscape-sun" /><div className="landscape-hill" /><div className="preview-empty"><Clapperboard size={22} strokeWidth={1.2} /><span>生成后在此预览</span></div></>}
+      {chosen?.assetUrl ? <><video src={url(chosen.assetUrl)} poster={chosen.posterUrl ? url(chosen.posterUrl) : undefined} controls preload="metadata" aria-label={`${node.title} 视频预览`} /><span className="preview-version">v{chosen.version}{chosen.mode === 'demo' ? ' / 本地示意' : ''}</span></> : <><div className="landscape-sun" /><div className="landscape-hill" /><div className="preview-empty"><Clapperboard size={22} strokeWidth={1.2} /><span>生成后在此预览</span></div></>}
     </div>
     <div className="node-editor"><label htmlFor={`prompt-${node.id}`}>镜头提示词 <span>PROMPT</span></label><ImeTextarea id={`prompt-${node.id}`} className="nodrag nopan nowheel" value={node.prompt} placeholder="描述主体、动作、场景和运镜…" maxLength={12000} onValueChange={value => patch(node.id, 'prompt', value)} />
       <div className="scene-references nodrag nopan">
@@ -66,7 +69,7 @@ function SceneNode({ data, selected }: NodeProps<FlowNode>) {
             {lastFrameBusy === node.id ? <LoaderCircle size={12} className="spin" /> : <Scissors size={12} />}{lastFrameBusy === node.id ? '截帧中' : '截尾帧给下镜'}
           </button>}
         </div>
-        {references.length > 0 && <div className="scene-image-strip" aria-label="已引用参考图">{references.map((n, i) => <span key={n.id} title={String(i + 1) + ' · ' + imageRoleLabels[n.imageRole || 'character'] + ' · ' + n.title}>{n.imageId ? <img src={'/api/images/' + n.imageId} alt={n.title} draggable={false} /> : <span>待上传</span>}<small>{imageRoleLabels[n.imageRole || 'character']}</small></span>)}</div>}
+        {references.length > 0 && <div className="scene-image-strip" aria-label="已引用参考图">{references.map((n, i) => <span key={n.id} title={String(i + 1) + ' · ' + imageRoleLabels[n.imageRole || 'character'] + ' · ' + n.title}>{n.imageId ? <img src={url('/api/images/' + n.imageId)} alt={n.title} draggable={false} /> : <span>待上传</span>}<small>{imageRoleLabels[n.imageRole || 'character']}</small></span>)}</div>}
       </div>
       <div className="node-parameters"><select className="nodrag nopan node-model-select" aria-label="镜头模型" value={modelInfo.model} onClick={e => e.stopPropagation()} onChange={e => setModel(node.id, e.target.value as SceneModel)}>{selectorModels.map(opt => <option key={opt.model} value={opt.model}>{opt.model}</option>)}</select>{resolutionOptions.length > 1 ? <select className="nodrag nopan" aria-label="镜头分辨率" value={modelInfo.resolution} onClick={e => e.stopPropagation()} onChange={e => setResolution(node.id, e.target.value)}>{resolutionOptions.map(res => <option key={res} value={res}>{res}</option>)}</select> : <span title={pixelSpec}>{modelInfo.resolution}</span>}<select className="nodrag nopan" aria-label="镜头时长" value={duration} onClick={e => e.stopPropagation()} onChange={e => setDuration(node.id, Number(e.target.value))}>{durationOptions.map(d => <option key={d} value={d}>{d}s</option>)}</select>{ratioOptions.length > 1 ? <select className="nodrag nopan" aria-label="镜头画幅" value={ratio} onClick={e => e.stopPropagation()} onChange={e => setAspectRatio(node.id, e.target.value)}>{ratioOptions.map(ar => <option key={ar} value={ar}>{ar}</option>)}</select> : <span>{ratio}</span>}{cost && <span className="node-price-pill" title={`${modelInfo.resolution} · ${pixelSpec} · ${cost.formattedUnit}`}>{cost.unit === 'job' ? cost.formattedUnit : `约 ${cost.formattedTotal}`}</span>}</div>
       {latest?.progress != null && !terminal.has(latest.status) && <div className="run-progress" role="progressbar" aria-label="生成进度" aria-valuenow={latest.progress} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${latest.progress}%` }} /></div>}
@@ -85,6 +88,7 @@ function TextNode({ data, selected }: NodeProps<FlowNode>) {
   </article>;
 }
 function ImageNode({ data, selected }: NodeProps<FlowNode>) {
+  const { url } = useApi();
   const { patch, focus, toggle, uploadImage, imageBusy, setImageRole } = useEditor(), node = data.item;
   const input = useRef<HTMLInputElement>(null), [missing, setMissing] = useState(false);
   useEffect(() => setMissing(false), [node.imageId]);
@@ -92,7 +96,7 @@ function ImageNode({ data, selected }: NodeProps<FlowNode>) {
     <Handle type="source" position={Position.Bottom} id="image" className="image-handle" aria-label="引用图片到镜头" />
     <header className="node-header"><div className="node-index"><label className="node-select nodrag nopan" onClick={e => e.stopPropagation()}><input type="checkbox" checked={!!selected} aria-label={`选择节点 ${node.title}`} onChange={() => toggle(node.id)} /></label><Layers3 size={13} /><span>VISUAL REFERENCE</span></div><span className="image-role-badge">{imageRoleLabels[node.imageRole || 'character']}</span></header>
     <ImeInput className="node-title nodrag nopan" aria-label="参考图标题" value={node.title} maxLength={120} onValueChange={value => patch(node.id, 'title', value)} />
-    <div className="reference-preview">{node.imageId && !missing ? <img src={`/api/images/${node.imageId}`} alt={node.title} draggable={false} onError={() => setMissing(true)} /> : <div className="reference-empty"><Layers3 size={28} strokeWidth={1} /><span>{missing ? '图片缺失，请重新上传' : '添加人物画像或场景背景'}</span></div>}</div>
+    <div className="reference-preview">{node.imageId && !missing ? <img src={url(`/api/images/${node.imageId}`)} alt={node.title} draggable={false} onError={() => setMissing(true)} /> : <div className="reference-empty"><Layers3 size={28} strokeWidth={1} /><span>{missing ? '图片缺失，请重新上传' : '添加人物画像或场景背景'}</span></div>}</div>
     <div className="image-node-fields nodrag nopan"><label>参考用途<select aria-label="参考图用途" value={node.imageRole || 'character'} onChange={e => setImageRole(node.id, e.target.value as ImageRole)}>{Object.entries(imageRoleLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label><input ref={input} type="file" hidden accept="image/png,image/jpeg,image/webp" aria-label="上传参考图文件" onChange={e => { uploadImage(node.id, e.target.files?.[0]); e.target.value = ''; }} /><button className="secondary-button" disabled={!!imageBusy} onClick={e => { e.stopPropagation(); input.current?.click(); }}>{imageBusy === node.id ? <LoaderCircle size={14} className="spin" /> : <Upload size={14} />}{imageBusy === node.id ? '上传中' : node.imageId ? '更换图片' : '上传图片'}</button>
     <ImeTextarea aria-label="参考图说明" placeholder="例如：保持人物发型与服装，背景只参考空间布局…" maxLength={12000} value={node.prompt} onValueChange={value => patch(node.id, 'prompt', value)} /><p>PNG / JPEG / WebP · 每张 ≤ 2 MB<br />紫色端口连接镜头的参考图输入</p></div>
   </article>;
@@ -129,30 +133,33 @@ function InteractiveCanvas({ nodes = [], onNodesChange, onNodeDragStop, ...props
 }
 
 function Dialog({ title, children, onClose, wide = false }: { title: string; children: ReactNode; onClose: () => void; wide?: boolean }) {
-  const ref = useRef<HTMLDivElement>(null), closeRef = useRef(onClose); closeRef.current = onClose;
+  const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    ref.current?.querySelector<HTMLElement>('button,input,select,textarea')?.focus();
-    const key = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === 'Escape') { event.stopPropagation(); closeRef.current(); }
-      if (event.key === 'Tab') {
-        const items = [...(ref.current?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href]') || [])];
-        if (!items.length) return;
-        const first = items[0], last = items[items.length - 1];
-        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-        if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
-      }
-    };
-    document.addEventListener('keydown', key, true);
-    return () => { document.removeEventListener('keydown', key, true); previous?.focus(); };
+    ref.current?.querySelector<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled)')?.focus();
+    return () => { previous?.focus(); };
   }, []);
-  return <div className="dialog-scrim" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}><div className={`dialog ${wide ? 'dialog-wide' : ''}`} role="dialog" aria-modal="true" aria-label={title} ref={ref}><header><h2>{title}</h2><IconButton title="关闭" onClick={onClose}><X size={18} /></IconButton></header>{children}</div></div>;
+  function key(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); }
+    if (event.key === 'Tab') {
+      const items = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled):not([hidden]),select:not(:disabled),textarea:not(:disabled),a[href],summary')]
+        .filter(item => item.getClientRects().length > 0);
+      const first = items[0], last = items.at(-1);
+      if (event.shiftKey && last && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      if (!event.shiftKey && first && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    }
+  }
+  return <div className="dialog-scrim" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}><div className={`dialog ${wide ? 'dialog-wide' : ''}`} role="dialog" aria-modal="true" aria-label={title} ref={ref} onKeyDown={key}><header><h2>{title}</h2><IconButton title="关闭" onClick={onClose}><X size={18} /></IconButton></header>{children}</div></div>;
 }
 
-export function App() { return <ReactFlowProvider><Workspace /></ReactFlowProvider>; }
-function Workspace() {
+export function App({ api = standaloneApi, embedded = false }: { api?: typeof standaloneApi; embedded?: boolean }) {
+  return <ApiContext.Provider value={api}><ReactFlowProvider><Workspace embedded={embedded} /></ReactFlowProvider></ApiContext.Provider>;
+}
+function Workspace({ embedded }: { embedded: boolean }) {
   const flow = useReactFlow<FlowNode>();
+  const { url, draftKey, get, mutate, pendingRequests, putLocal, readLocal } = useApi();
+  const workspace = useRef<HTMLDivElement>(null), flowStage = useRef<HTMLElement>(null);
   const [config, setConfig] = useState<Config | null>(null), [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [modelsCatalog, setModelsCatalog] = useState<ModelsCatalog | null>(null), [modelsLoading, setModelsLoading] = useState(false);
   const [project, setProject] = useState<Project | null>(null), [graph, setGraph] = useState<Graph | null>(null), [runs, setRuns] = useState<Run[]>([]);
@@ -160,6 +167,8 @@ function Workspace() {
   const [saveStatus, setSaveStatus] = useState('saved'), [toast, setToast] = useState(''), [bootError, setBootError] = useState(''), [online, setOnline] = useState(true);
   const [pending, setPending] = useState<Pending[]>([]), [busy, setBusy] = useState(false), [generateIds, setGenerateIds] = useState<string[] | null>(null);
   const [showSettings, setShowSettings] = useState(false), [showHelp, setShowHelp] = useState(false), [showProjects, setShowProjects] = useState(false), [showTasks, setShowTasks] = useState(false);
+  const [showAssistant, setShowAssistant] = useState(false);
+  const [recoverRun, setRecoverRun] = useState<Run | null>(null), [recoverTaskId, setRecoverTaskId] = useState('');
   const [preview, setPreview] = useState<SequenceClip[] | null>(null), [previewIndex, setPreviewIndex] = useState(0);
   const [referenceScene, setReferenceScene] = useState<string | null>(null);
   const [exports, setExports] = useState<FilmExport[]>([]), [showExports, setShowExports] = useState(false);
@@ -168,6 +177,7 @@ function Workspace() {
   const saving = useRef<Promise<void> | null>(null), fileInput = useRef<HTMLInputElement>(null);
   const mounted = useRef(true), polling = useRef(false);
   const commandBusy = useRef(false);
+  const assistantSync = useRef<Promise<void> | null>(null);
   const [imageBusy, setImageBusy] = useState<string | null>(null);
   const [lastFrameBusy, setLastFrameBusy] = useState<string | null>(null);
   const notify = useCallback((message: string) => setToast(message), []);
@@ -187,20 +197,31 @@ function Workspace() {
     } finally {
       if (mounted.current) setModelsLoading(false);
     }
-  }, [notify]);
+  }, [get, notify]);
 
+  const connectService = useCallback(async () => {
+    try {
+      const [config, projects] = await Promise.all([get<Config>('/api/config'), get<ProjectSummary[]>('/api/projects')]);
+      if (!mounted.current) return;
+      setConfig(config); setProjects(projects); setBootError(''); void refreshModels(false);
+    } catch (error) {
+      if (mounted.current) setBootError(embedded && error instanceof ApiError
+        ? error.message
+        : '无法连接本地服务，请先启动后端，然后重新连接。');
+    }
+  }, [embedded, get, refreshModels]);
   useEffect(() => {
     mounted.current = true;
-    Promise.all([get<Config>('/api/config'), get<ProjectSummary[]>('/api/projects')]).then(([c, p]) => { if (!mounted.current) return; setConfig(c); setProjects(p); setBootError(''); void refreshModels(false); }).catch(() => setBootError('无法连接本地服务，请先启动后端，然后重新连接。'));
+    void connectService();
     syncPending();
     return () => { mounted.current = false; };
-  }, [refreshModels]);
+  }, [connectService]);
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 6000); return () => clearTimeout(timer); }, [toast]);
 
   const refreshRuns = useCallback(async (projectId: string) => {
     const result = await get<Run[]>(`/api/runs?projectId=${encodeURIComponent(projectId)}`);
     if (projectRef.current?.id === projectId) { setRuns(previous => stable(previous) === stable(result) ? previous : result); setOnline(true); }
-  }, []);
+  }, [get]);
   useEffect(() => {
     if (!project) return;
     const check = async () => { if (polling.current) return; polling.current = true; try { await refreshRuns(project.id); } catch { setOnline(false); } finally { polling.current = false; } };
@@ -210,7 +231,7 @@ function Workspace() {
   const refreshExports = useCallback(async (projectId: string) => {
     const result = await get<FilmExport[]>('/api/exports?projectId=' + encodeURIComponent(projectId));
     if (projectRef.current?.id === projectId) setExports(previous => stable(previous) === stable(result) ? previous : result);
-  }, []);
+  }, [get]);
   useEffect(() => {
     if (!project) return;
     let inFlight = false;
@@ -449,6 +470,33 @@ function Workspace() {
     past.current = []; future.current = []; setProject(record); setGraph(next); setRuns([]); setExports([]); setShowExports(false); setReferenceScene(null); setPreview(null); setSelected(new Set()); setFocused(next.nodes.find(n => n.kind === 'scene')?.id || null);
     setSaveStatus(blocked.current ? 'conflict' : stable(next) === savedHash.current ? 'saved' : 'dirty'); setShowProjects(false); setOnline(true);
   }
+  const syncAssistantCanvas = useCallback(() => {
+    const previous = assistantSync.current ?? Promise.resolve();
+    const task = previous.catch(() => {}).then(async () => {
+      const currentId = projectRef.current?.id;
+      if (!currentId) return;
+      try {
+        const record = await get<Project>(`/api/projects/${currentId}`);
+        if (projectRef.current?.id !== currentId || record.revision <= revision.current) return;
+        if (blocked.current || stable(graphRef.current) !== savedHash.current) {
+          notify('AI 助手已更新服务端画布，但本地还有未保存的修改。请先备份并处理保存冲突。');
+          return;
+        }
+        projectRef.current = record; graphRef.current = record.graph; revision.current = record.revision;
+        savedHash.current = stable(record.graph); blocked.current = false;
+        past.current = []; future.current = [];
+        setProject(record); setGraph(record.graph); setSaveStatus('saved'); setOnline(true);
+        try { putLocal(draftKey(record.id), { graph: record.graph, revision: record.revision }); } catch { /* server copy remains authoritative */ }
+        const ids = new Set(record.graph.nodes.map(node => node.id));
+        setSelected(old => new Set([...old].filter(id => ids.has(id))));
+        setFocused(old => old && ids.has(old) ? old : record.graph.nodes.find(node => node.kind === 'scene')?.id ?? null);
+        void refreshRuns(record.id).catch(() => { /* status polling retries */ });
+      } catch { /* keep the current canvas on transient read errors */ }
+    });
+    assistantSync.current = task;
+    void task.finally(() => { if (assistantSync.current === task) assistantSync.current = null; }).catch(() => {});
+    return task;
+  }, [draftKey, get, notify, putLocal, refreshRuns]);
   async function createProject(example: boolean, imported?: Graph) {
     if (commandBusy.current) return; commandBusy.current = true; setBusy(true);
     try {
@@ -500,7 +548,7 @@ function Workspace() {
       if (imageReferences(graphRef.current, connectToScene).length >= (config?.referenceImages?.maxCount ?? 9)) { notify('此镜头的参考图已达上限'); return; }
       if (graphRef.current.edges.length >= 600) { notify('项目最多保存 600 条连线'); return; }
     }
-    const canvas = document.querySelector('.flow-stage')?.getBoundingClientRect();
+    const canvas = flowStage.current?.getBoundingClientRect();
     const position = flow.screenToFlowPosition({ x: (canvas?.left || 60) + (canvas?.width || 700) / 2, y: (canvas?.top || 60) + 130 });
     position.x -= 160;
     while (graphRef.current.nodes.some(n => Math.abs(n.x - position.x) < 350 && Math.abs(n.y - position.y) < (n.kind === 'scene' ? 470 : 270))) position.x += 380;
@@ -514,7 +562,7 @@ function Workspace() {
     } return g; }); setSelected(new Set([node.id])); setFocused(node.id);
     requestAnimationFrame(() => requestAnimationFrame(() => {
       void flow.fitView({ nodes: [{ id: node.id }], padding: 0.2, minZoom: 0.5, maxZoom: 0.95, duration: 220 }).then(() => {
-        if (kind === 'scene') document.getElementById(`prompt-${node.id}`)?.focus({ preventScroll: true });
+        if (kind === 'scene') workspace.current?.querySelector<HTMLElement>(`#prompt-${CSS.escape(node.id)}`)?.focus({ preventScroll: true });
       });
     }));
     notify(kind === 'scene' ? '镜头已添加并定位，直接填写卡片中的提示词，再点击「生成」。' : kind === 'image' ? '参考图卡片已添加，点击「上传图片」加入人物或背景。' : '节点已添加并定位到画布中央。');
@@ -522,21 +570,25 @@ function Workspace() {
   function copySelected() { if (!graphRef.current || !selected.size) return; if (graphRef.current.nodes.length + selected.size > 150) { notify('复制后超过首版 150 个节点限制'); return; } const result = copyNodes(graphRef.current, selected); change(result.graph); setSelected(new Set(result.copiedIds)); setFocused(result.copiedIds[0] || null); }
   function deleteSelected() { if (!selected.size || !graphRef.current) return; change(removeNodes(graphRef.current, selected)); setSelected(new Set()); setFocused(null); notify('已移除节点；历史任务与视频仍保留，可在任务列表找到。'); }
   const keyActions = useRef({ undo, copySelected, deleteSelected, save }); keyActions.current = { undo, copySelected, deleteSelected, save };
-  useEffect(() => {
-    const key = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (!projectRef.current || event.defaultPrevented || document.querySelector('[role="dialog"]')) return;
-      const input = event.target as HTMLElement;
-      if (input.closest('input,textarea,select,[contenteditable="true"]')) return;
-      const command = event.ctrlKey || event.metaKey;
-      if (command && event.key.toLowerCase() === 's') { event.preventDefault(); void keyActions.current.save().catch(e => notify(e.message)); }
-      if (command && event.key.toLowerCase() === 'z') { event.preventDefault(); keyActions.current.undo(event.shiftKey); }
-      if (command && event.key.toLowerCase() === 'y') { event.preventDefault(); keyActions.current.undo(true); }
-      if (command && event.key.toLowerCase() === 'd') { event.preventDefault(); keyActions.current.copySelected(); }
-      if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); keyActions.current.deleteSelected(); }
-    };
-    document.addEventListener('keydown', key); return () => document.removeEventListener('keydown', key);
+  const onShortcut = useCallback((event: KeyboardEvent | ReactKeyboardEvent<HTMLDivElement>) => {
+    if (('nativeEvent' in event ? event.nativeEvent.isComposing : event.isComposing) || event.keyCode === 229) return;
+    if (!projectRef.current || event.defaultPrevented || workspace.current?.querySelector('[role="dialog"]')) return;
+    const input = event.target;
+    if (input instanceof Element && input.closest('input,textarea,select,[contenteditable="true"]')) return;
+    const command = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    if (!(command && ['s', 'z', 'y', 'd'].includes(key)) && key !== 'delete' && key !== 'backspace') return;
+    event.preventDefault(); event.stopPropagation();
+    if (key === 's') void keyActions.current.save().catch(e => notify(e.message));
+    else if (key === 'z') keyActions.current.undo(event.shiftKey);
+    else if (key === 'y') keyActions.current.undo(true);
+    else if (key === 'd') keyActions.current.copySelected();
+    else keyActions.current.deleteSelected();
   }, [notify]);
+  useEffect(() => {
+    if (embedded) return;
+    document.addEventListener('keydown', onShortcut); return () => document.removeEventListener('keydown', onShortcut);
+  }, [embedded, onShortcut]);
 
   function connect(candidate: CanvasEdge) {
     const g = graphRef.current; if (!g) return;
@@ -588,14 +640,18 @@ function Workspace() {
     } catch (error) { setGenerateIds(null); notify((error as Error).message); } finally { commandBusy.current = false; setBusy(false); syncPending(); }
   }
   async function runAction(run: Run, recover = false) {
-    let taskId: string | null = null;
-    if (recover) { taskId = window.prompt('填写在服务商后台核实过的 task_id。此操作只恢复查询，不重新生成。'); if (!taskId) return; }
+    if (recover) { setRecoverTaskId(''); setRecoverRun(run); }
+    else await submitRunAction(run);
+  }
+  async function submitRunAction(run: Run, taskId?: string) {
     if (commandBusy.current) return; commandBusy.current = true; setBusy(true);
     try {
       const requestId = id();
-      await mutate<Run>({ requestId, path: `/api/runs/${run.id}/${recover ? 'recover' : 'retry'}`, method: 'POST', label: recover ? '关联已有任务' : '恢复查询或下载', projectId: run.projectId, body: { requestId, ...(taskId ? { taskId } : {}) } });
+      await mutate<Run>({ requestId, path: `/api/runs/${run.id}/${taskId ? 'recover' : 'retry'}`, method: 'POST', label: taskId ? '关联已有任务' : '恢复查询或下载', projectId: run.projectId, body: { requestId, ...(taskId ? { taskId } : {}) } });
+      if (taskId) setRecoverRun(null);
       await refreshRuns(run.projectId);
-    } catch (error) { notify((error as Error).message); } finally { commandBusy.current = false; setBusy(false); syncPending(); }
+    } catch (error) { if (taskId) setRecoverRun(null); notify((error as Error).message); }
+    finally { commandBusy.current = false; setBusy(false); syncPending(); }
   }
 
   // First completed version becomes usable; subsequent generations never replace an explicit choice.
@@ -630,7 +686,7 @@ function Workspace() {
   const focusedCost = focusedModelInfo ? estimateSceneCost(focusedSpec, focusedModelInfo.resolution, focusedDuration) : null;
   useEffect(() => {
     if (!project) return;
-    const stage = document.querySelector('.flow-stage');
+    const stage = flowStage.current;
     if (!stage) return;
     let narrow: boolean | null = null;
     const observer = new ResizeObserver(entries => {
@@ -712,18 +768,18 @@ function Workspace() {
 
   const projectList = <div className="project-options"><div className="new-project-options"><button onClick={() => void createProject(false)} disabled={busy}><Plus size={18} />空白项目<span>从第一个镜头开始</span></button><button onClick={() => void createProject(true)} disabled={busy}><Clapperboard size={18} />三镜头示例<span>体验完整创作流程</span></button></div><div className="section-heading">最近的项目 <span>{projects.length}</span></div>{projects.map((p, index) => <button key={p.id} className="project-row" disabled={busy} onClick={() => void chooseProject(p.id)}><span className={`project-cover landscape-${index % 3}`}><Film size={19} /></span><span><strong>{p.title}</strong><small>{p.sceneCount} 个镜头 · {new Date(p.updatedAt * 1000).toLocaleString('zh-CN')}</small></span><ArrowRight size={16} /></button>)}{!projects.length && <p className="empty-copy">你的下一个故事，从这里开始。</p>}</div>;
 
-  return <div className="application">
+  return <div className="application" ref={workspace} onKeyDown={embedded ? onShortcut : undefined}>
     <input ref={fileInput} type="file" accept=".json,application/json" hidden aria-label="导入画布备份" onChange={e => void importFile(e.target.files?.[0])} />
     <header className="app-header"><button className="brand" onClick={() => { setShowProjects(true); void get<ProjectSummary[]>('/api/projects').then(setProjects).catch(() => notify('项目列表暂时不可用')); }} aria-label="打开项目"><span className="brand-symbol"><Clapperboard size={20} /></span><span>镜织<small>SHOTWEAVE</small></span></button><span className="header-divider" />
       {graph ? <div className="project-name"><ImeInput aria-label="项目名称" maxLength={120} value={graph.title} onValueChange={value => change(g => ({ ...g, title: value || '未命名短片' }), { group: 'project-title' })} /><button className={`save-state ${saveStatus}`} onClick={() => void save().catch(e => notify(e.message))}>{saveStatus === 'saving' ? <LoaderCircle size={12} className="spin" /> : saveStatus === 'saved' ? <Check size={12} /> : <Save size={12} />}{({ saved: '已保存', dirty: '待保存', saving: '保存中', error: '保存失败 · 重试', conflict: '版本冲突' } as Record<string, string>)[saveStatus]}</button></div> : <span className="header-subtitle">AI 分镜创作工作台</span>}
-      <div className="header-actions"><span className={`mode-pill ${config?.mode || ''}`}><span />{config?.mode === 'live' ? '真实生成' : config ? '演示模式' : '连接中'}</span>{graph && <><button className="text-button backup-button" onClick={downloadBackup}><Download size={15} />备份画布</button><button className="primary-button" disabled={!selectedScenes.length || busy} onClick={() => openGenerate(selectedScenes)}><Play size={13} fill="currentColor" />生成选中{selectedScenes.length > 0 && <span className="button-count">{selectedScenes.length}</span>}</button></>}<IconButton title="服务设置" onClick={() => setShowSettings(true)}><Settings2 size={18} /></IconButton></div>
+      <div className="header-actions"><span className={`mode-pill ${config?.mode || ''}`}><span />{config?.mode === 'live' ? '真实生成' : config ? '演示模式' : '连接中'}</span>{graph && <><button className={`text-button assistant-toggle ${showAssistant ? 'active' : ''}`} onClick={() => setShowAssistant(open => !open)} title="打开 AI 画布助手" aria-pressed={showAssistant}><Sparkles size={14} />AI 助手</button><button className="text-button backup-button" onClick={downloadBackup}><Download size={15} />备份画布</button><button className="primary-button" disabled={!selectedScenes.length || busy} onClick={() => openGenerate(selectedScenes)}><Play size={13} fill="currentColor" />生成选中{selectedScenes.length > 0 && <span className="button-count">{selectedScenes.length}</span>}</button></>}<IconButton title="服务设置" onClick={() => setShowSettings(true)}><Settings2 size={18} /></IconButton></div>
     </header>
     {pending.length > 0 && <div className="notice pending-notice"><span>有 {pending.length} 个请求尚未确认 · {pending[0].label}。已保留原请求标识。</span><button disabled={busy} onClick={() => void recoverPending(pending[0])}><RefreshCw size={13} />恢复同一请求</button></div>}
     {!online && graph && <div className="notice">暂时无法连接服务。已保存任务仍由后台处理，恢复连接后继续查询；不会自动重新生成。</div>}
     {saveStatus === 'conflict' && graph && <div className="notice"><span>本地草稿与服务端版本冲突。先备份草稿，再载入服务端项目。</span><button onClick={downloadBackup}>导出本地备份</button><button onClick={async () => { try { const record = await get<Project>(`/api/projects/${project!.id}`); localStorage.removeItem(draftKey(record.id)); blocked.current = false; await openProject(record); } catch (e) { notify((e as Error).message); } }}>载入服务端版本</button></div>}
-    {!graph ? <main className="home"><div className="home-intro"><span className="eyebrow">WEAVE YOUR SHOTS INTO STORIES</span><h1>让想法，<br />在画布上发生。</h1><p>连接场景，写下镜头，生成你的下一支短片。</p><div className="home-note"><span>01 构思场景</span><ArrowRight size={14} /><span>02 生成镜头</span><ArrowRight size={14} /><span>03 串成故事</span></div><button className="text-button" onClick={() => fileInput.current?.click()}><Upload size={15} />导入画布备份</button>{bootError && <div className="home-error"><p>{bootError}</p><button className="secondary-button" onClick={() => { void Promise.all([get<Config>('/api/config'), get<ProjectSummary[]>('/api/projects')]).then(([c, p]) => { setConfig(c); setProjects(p); setBootError(''); }).catch(() => notify('仍未连接到服务')); }}>重新连接</button></div>}</div><div className="home-projects">{projectList}</div></main> : <>
-      <main className="editor-layout"><nav className="tool-rail" aria-label="画布工具"><div className="rail-top"><button className="rail-tool active" aria-label="选择与移动" title="拖动卡片移动；拖动空白处平移；Shift 框选"><MousePointer2 size={19} /><span>选择</span></button><span className="rail-rule" /><button className="rail-tool rail-add" title="新增镜头：添加后直接填写提示词" onClick={() => addNode('scene')}><Plus size={20} /><span>加镜头</span></button><button className="rail-tool" onClick={() => addNode('text')}><Text size={20} /><span>文本</span></button><button className="rail-tool" onClick={() => addNode('image')}><Layers3 size={20} /><span>参考图</span></button><button className="rail-tool" onClick={() => addNode('note')}><StickyNote size={20} /><span>备注</span></button></div><div className="rail-bottom"><button className="rail-tool" onClick={() => setShowTasks(true)}><Layers3 size={20} /><span>任务{activeRuns.length ? ` ${activeRuns.length}` : ''}</span></button><button className="rail-tool" onClick={() => { setShowProjects(true); void get<ProjectSummary[]>('/api/projects').then(setProjects); }}><FolderOpen size={20} /><span>项目</span></button><button className="rail-tool" aria-label="帮助与快捷键" onClick={() => setShowHelp(true)}><CircleHelp size={19} /><span>帮助</span></button></div></nav>
-      <section className="flow-stage" aria-label="分镜画布">
+    {!graph ? <main className="home"><div className="home-intro"><span className="eyebrow">WEAVE YOUR SHOTS INTO STORIES</span><h1>让想法，<br />在画布上发生。</h1><p>连接场景，写下镜头，生成你的下一支短片。</p><div className="home-note"><span>01 构思场景</span><ArrowRight size={14} /><span>02 生成镜头</span><ArrowRight size={14} /><span>03 串成故事</span></div><button className="text-button" onClick={() => fileInput.current?.click()}><Upload size={15} />导入画布备份</button>{bootError && <div className="home-error"><p>{bootError}</p><button className="secondary-button" onClick={() => void connectService()}>重新连接</button></div>}</div><div className="home-projects">{projectList}</div></main> : <>
+      <main className={`editor-layout ${showAssistant ? 'assistant-open' : ''}`}><nav className="tool-rail" aria-label="画布工具"><div className="rail-top"><button className="rail-tool active" aria-label="选择与移动" title="拖动卡片移动；拖动空白处平移；Shift 框选"><MousePointer2 size={19} /><span>选择</span></button><span className="rail-rule" /><button className="rail-tool rail-add" title="新增镜头：添加后直接填写提示词" onClick={() => addNode('scene')}><Plus size={20} /><span>加镜头</span></button><button className="rail-tool" onClick={() => addNode('text')}><Text size={20} /><span>文本</span></button><button className="rail-tool" onClick={() => addNode('image')}><Layers3 size={20} /><span>参考图</span></button><button className="rail-tool" onClick={() => addNode('note')}><StickyNote size={20} /><span>备注</span></button></div><div className="rail-bottom"><button className="rail-tool" onClick={() => setShowTasks(true)}><Layers3 size={20} /><span>任务{activeRuns.length ? ` ${activeRuns.length}` : ''}</span></button><button className="rail-tool" onClick={() => { setShowProjects(true); void get<ProjectSummary[]>('/api/projects').then(setProjects); }}><FolderOpen size={20} /><span>项目</span></button><button className="rail-tool" aria-label="帮助与快捷键" onClick={() => setShowHelp(true)}><CircleHelp size={19} /><span>帮助</span></button></div></nav>
+      <section className="flow-stage" ref={flowStage} aria-label="分镜画布" tabIndex={embedded ? 0 : undefined}>
         <div className="canvas-heading"><div><span className="eyebrow">STORY CANVAS</span><h1>每一个镜头，都通向故事。</h1></div><div className="canvas-heading-actions"><div className="canvas-legend"><span className="legend-sequence" />播放顺序<span className="legend-text" />共享文本</div><button className="secondary-button add-reference-button" onClick={() => addNode('image')}><Upload size={14} />参考图</button><button className="primary-button add-scene-button" onClick={() => addNode('scene')}><Plus size={16} />新增镜头</button></div></div>
         <div className="canvas-edit-tools"><IconButton title="撤销 Ctrl+Z" disabled={!past.current.length} onClick={() => undo()}><Undo2 size={16} /></IconButton><IconButton title="重做 Ctrl+Shift+Z" disabled={!future.current.length} onClick={() => undo(true)}><Redo2 size={16} /></IconButton><span /><IconButton title="复制选中节点 Ctrl+D" disabled={!selected.size} onClick={copySelected}><Copy size={15} /></IconButton><IconButton title="移除选中节点 Delete" disabled={!selected.size} onClick={deleteSelected}><Trash2 size={15} /></IconButton></div>
         <EditorContext.Provider value={{ graph, runs, config, modelOptions, patch, setDuration, setModel, setResolution, setAspectRatio, focus, generate: openGenerate, toggle, uploadImage: (nodeId, file) => void uploadImage(nodeId, file), imageBusy, extractLastFrame: (sceneId, run) => void extractLastFrame(sceneId, run), lastFrameBusy, setImageRole, pickReferences: sceneId => { setFocused(sceneId); setReferenceScene(sceneId); } }}><InteractiveCanvas key={project!.id} nodes={flowNodes} edges={flowEdges} nodeTypes={nodeTypes} minZoom={0.15} maxZoom={2} defaultViewport={graph.viewport} deleteKeyCode={null} selectionKeyCode="Shift" multiSelectionKeyCode={['Meta', 'Control']} panOnDrag={[0, 1, 2]} selectionOnDrag={false} selectNodesOnDrag={false} connectionRadius={24}
@@ -746,7 +802,7 @@ function Workspace() {
         </InteractiveCanvas></EditorContext.Provider>
         <div className="canvas-hint">拖动卡片移动 · 拖动空白处平移 · Shift 框选 · 滚轮缩放</div>
       </section>
-      <aside className="inspector" aria-label="镜头参数与版本"><header className="inspector-heading"><span className="eyebrow">INSPECTOR</span><h2>{focusedNode ? focusedNode.kind === 'scene' ? '镜头详情' : focusedNode.kind === 'text' ? '共享设定' : focusedNode.kind === 'image' ? '参考图' : '创作备注' : '项目设定'}</h2></header>
+      <aside className={`inspector ${showAssistant ? 'assistant-hidden' : ''}`} aria-label="镜头参数与版本"><header className="inspector-heading"><span className="eyebrow">INSPECTOR</span><h2>{focusedNode ? focusedNode.kind === 'scene' ? '镜头详情' : focusedNode.kind === 'text' ? '共享设定' : focusedNode.kind === 'image' ? '参考图' : '创作备注' : '项目设定'}</h2></header>
         {focusedNode ? <><div className="inspector-title">{focusedNode.title || '未命名节点'}<span>{focusedNode.kind === 'scene' ? 'SCENE' : focusedNode.kind === 'text' ? 'CONTEXT' : focusedNode.kind === 'image' ? 'IMAGE' : 'NOTE'}</span></div>
         {focusedNode.kind === 'scene' && focusedModelInfo ? <>
           <section className="inspector-section"><div className="section-heading">生成参数 <div className="section-heading-actions"><span className="model-count-badge">{modelOptions.length} 模型</span><IconButton title="拉取最新视频模型列表" disabled={modelsLoading} onClick={() => void refreshModels(true)}><RefreshCw size={12} className={modelsLoading ? 'spin' : ''} /></IconButton></div></div><div className="parameter-grid"><div className="parameter-span"><label htmlFor="inspector-model">模型</label><select id="inspector-model" aria-label="生成模型" value={focusedModelInfo.model} onChange={e => setModel(focusedNode.id, e.target.value as SceneModel)}>{focusedSelectorModels.map(opt => <option key={opt.model} value={opt.model}>{opt.model}</option>)}</select></div><div><label htmlFor="inspector-resolution">分辨率</label>{focusedResolutionOptions.length > 1 ? <select id="inspector-resolution" aria-label="生成分辨率" value={focusedModelInfo.resolution} onChange={e => setResolution(focusedNode.id, e.target.value)}>{focusedResolutionOptions.map(res => { const t = findPricingTier(focusedSpec?.pricing, res); const u = focusedSpec?.pricing?.unit === 'job' ? '次' : 's'; return <option key={res} value={res}>{t ? `${res} · ¥${t.standard}/${u}` : res}</option>; })}</select> : <strong>{focusedModelInfo.resolution}</strong>}</div><div><label htmlFor="inspector-duration">时长</label><select id="inspector-duration" aria-label="生成时长" value={focusedDuration} onChange={e => setDuration(focusedNode.id, Number(e.target.value))}>{focusedDurationOptions.map(d => <option key={d} value={d}>{d} 秒</option>)}</select></div><div><label htmlFor="inspector-ratio">画幅</label>{focusedRatioOptions.length > 1 ? <select id="inspector-ratio" aria-label="生成画幅" value={focusedRatio} onChange={e => setAspectRatio(focusedNode.id, e.target.value)}>{focusedRatioOptions.map(ar => <option key={ar} value={ar}>{ar}</option>)}</select> : <strong>{focusedRatioOptions[0] || parameters.ratio}</strong>}</div></div>
@@ -785,7 +841,9 @@ function Workspace() {
           </section>
         </> : <p className="inspector-explainer">{focusedNode.kind === 'text' ? '共享文本连接到镜头顶部后，会自动加入完整提示词。修改设定保留旧版本，不会自动生成。' : focusedNode.kind === 'image' ? '在卡片中上传人物画像或场景背景，选择用途并补充说明。通过紫色端口或镜头详情引用；同一张图可被多个镜头复用。更换图片不会覆盖历史快照。' : '备注只记录创作思路，不会进入模型提示词。'}</p>}</> : <p className="inspector-explainer">选中镜头可查看完整提示词、关联设定与历史版本。</p>}
         <section className="inspector-section project-brief"><label className="section-heading" htmlFor="project-brief">项目通用设定</label><ImeTextarea id="project-brief" value={graph.brief} maxLength={12000} placeholder="所有镜头共同遵循的要求（可选）" onValueChange={value => change(g => ({ ...g, brief: value }), { group: 'brief' })} /><p className="subtle">拼装顺序：通用设定 → 引用文本 → 镜头提示词。</p></section>
-      </aside></main>
+      </aside>{showAssistant && graph && project && <CanvasAssistant key={project.id} projectId={project.id}
+        onBeforeSend={async () => { if (blocked.current) throw new Error('项目存在保存冲突，请先处理冲突后再使用 AI 助手。'); await save(); }}
+        onCanvasChanged={syncAssistantCanvas} onClose={() => setShowAssistant(false)} />}</main>
       <section className="sequence-panel" aria-label="成片序列">
         <header>
           <div className="sequence-title"><h2>镜头轨道</h2><span className="sequence-count">{chain.length} 镜头 · {clips.reduce((sum, clip) => sum + clip.duration, 0)}s</span>
@@ -826,7 +884,7 @@ function Workspace() {
       });
       const knownCosts = items.filter(it => it.itemCost);
       const totalEstimate = knownCosts.reduce((sum, it) => sum + (it.itemCost?.total || 0), 0);
-      return <Dialog title={config?.mode === 'demo' ? '运行本地演示' : '确认生成镜头'} onClose={() => { if (!busy) setGenerateIds(null); }}><div className="generation-summary"><span className="large-number">{String(generateIds.length).padStart(2, '0')}</span><div>个独立视频任务<p>{knownCosts.length ? `预估合计约 ${formatMoney(totalEstimate)}（标准时段 ×1，最终以平台结算为准）` : '按各镜头所选模型、分辨率、画幅与时长提交'}</p></div></div><div className="generation-items">{items.map(({ nodeId, itemNode, itemModel, itemDur, itemRatio, itemCost }) => <div key={nodeId}><Film size={16} /><span>{itemNode?.title}</span><span>{itemModel.model} · {itemModel.resolution} ({resolutionPixelSpec(itemModel.resolution, itemRatio)}) · {itemDur}s{itemCost ? ` · 约 ${itemCost.formattedTotal}` : ''}</span></div>)}</div><p className="dialog-note">{config?.mode === 'demo' ? '将生成带有演示标记的本地风景短片，用于体验队列、预览和下载。内容并非 AI 生成，不消耗额度。' : '会调用已配置的真实视频接口并可能计费；预估价参照模型广场标准时段，实际扣费以平台使用记录为准。关闭页面不影响后台任务。'}</p><div className="generation-reference-context">{generateIds.map(sceneId => { const refs = imageReferences(graph, sceneId); return refs.length ? <div key={sceneId}><strong>{graph.nodes.find(n => n.id === sceneId)?.title} · {refs.length} 张参考图</strong><div className="reference-thumbnails">{refs.map((n, i) => <figure key={n.id}><img src={`/api/images/${n.imageId}`} alt={n.title} /><figcaption>{i + 1} · {imageRoleLabels[n.imageRole || 'character']} · {n.title}</figcaption></figure>)}</div></div> : null; })}</div>{generateIds.some(sceneId => imageReferences(graph, sceneId).length > 0) && <p className="warning-copy">{config?.mode === 'demo' ? '本地演示将记录图片快照；示意短片不响应参考图。' : items.some(it => it.itemModel.spec?.imageInputMode === 'first_last_frame') ? '所选模型仅支持首尾帧：第 1 张图片将作为首帧（first_frame），第 2 张将作为尾帧（last_frame）自动上传提交。' : '提交时将自动上传参考图（上传本身不计视频生成费），提示词按 Picture 1、Picture 2 顺序引用。'}</p>}{runs.some(r => generateIds.includes(r.sceneId) && r.status === 'uncertain') && <p className="warning-copy">选中镜头存在结果待确认的旧任务，创建新版本可能重复计费。建议先核对旧 task_id。</p>}<div className="dialog-footer"><button className="secondary-button" disabled={busy} onClick={() => setGenerateIds(null)}>返回编辑</button><button className="primary-button" disabled={busy || !config?.configured} onClick={() => void submitGeneration()}>{busy ? <LoaderCircle size={15} className="spin" /> : <Play size={14} />}{busy ? '正在提交' : config?.configured ? '确认运行' : '后端尚未配置密钥'}</button></div></Dialog>;
+      return <Dialog title={config?.mode === 'demo' ? '运行本地演示' : '确认生成镜头'} onClose={() => { if (!busy) setGenerateIds(null); }}><div className="generation-summary"><span className="large-number">{String(generateIds.length).padStart(2, '0')}</span><div>个独立视频任务<p>{knownCosts.length ? `预估合计约 ${formatMoney(totalEstimate)}（标准时段 ×1，最终以平台结算为准）` : '按各镜头所选模型、分辨率、画幅与时长提交'}</p></div></div><div className="generation-items">{items.map(({ nodeId, itemNode, itemModel, itemDur, itemRatio, itemCost }) => <div key={nodeId}><Film size={16} /><span>{itemNode?.title}</span><span>{itemModel.model} · {itemModel.resolution} ({resolutionPixelSpec(itemModel.resolution, itemRatio)}) · {itemDur}s{itemCost ? ` · 约 ${itemCost.formattedTotal}` : ''}</span></div>)}</div><p className="dialog-note">{config?.mode === 'demo' ? '将生成带有演示标记的本地风景短片，用于体验队列、预览和下载。内容并非 AI 生成，不消耗额度。' : '会调用已配置的真实视频接口并可能计费；预估价参照模型广场标准时段，实际扣费以平台使用记录为准。关闭页面不影响后台任务。'}</p><div className="generation-reference-context">{generateIds.map(sceneId => { const refs = imageReferences(graph, sceneId); return refs.length ? <div key={sceneId}><strong>{graph.nodes.find(n => n.id === sceneId)?.title} · {refs.length} 张参考图</strong><div className="reference-thumbnails">{refs.map((n, i) => <figure key={n.id}><img src={url(`/api/images/${n.imageId}`)} alt={n.title} /><figcaption>{i + 1} · {imageRoleLabels[n.imageRole || 'character']} · {n.title}</figcaption></figure>)}</div></div> : null; })}</div>{generateIds.some(sceneId => imageReferences(graph, sceneId).length > 0) && <p className="warning-copy">{config?.mode === 'demo' ? '本地演示将记录图片快照；示意短片不响应参考图。' : items.some(it => it.itemModel.spec?.imageInputMode === 'first_last_frame') ? '所选模型仅支持首尾帧：第 1 张图片将作为首帧（first_frame），第 2 张将作为尾帧（last_frame）自动上传提交。' : '提交时将自动上传参考图（上传本身不计视频生成费），提示词按 Picture 1、Picture 2 顺序引用。'}</p>}{runs.some(r => generateIds.includes(r.sceneId) && r.status === 'uncertain') && <p className="warning-copy">选中镜头存在结果待确认的旧任务，创建新版本可能重复计费。建议先核对旧 task_id。</p>}<div className="dialog-footer"><button className="secondary-button" disabled={busy} onClick={() => setGenerateIds(null)}>返回编辑</button><button className="primary-button" disabled={busy || !config?.configured} onClick={() => void submitGeneration()}>{busy ? <LoaderCircle size={15} className="spin" /> : <Play size={14} />}{busy ? '正在提交' : config?.configured ? '确认运行' : '后端尚未配置密钥'}</button></div></Dialog>;
     })()}
     {showSettings && <Dialog title="生成服务与模型目录" wide onClose={() => setShowSettings(false)}><div className="service-status"><span className="live-dot" /><strong>{config?.mode === 'live' ? '真实接口模式' : '本地演示模式'}</strong><span>{config?.configured ? '可用' : '未配置'}</span></div><p className="dialog-note">默认模型：{parameters.model} · {parameters.resolution} · {parameters.duration} 秒 · {parameters.ratio}。API Key 由本机后端保存，不进入浏览器、画布备份或前端代码。</p>
       <div className="models-catalog-box"><div className="section-heading">已拉取的视频模型与清晰度价卡（{modelOptions.length}）<button type="button" className="text-button" disabled={modelsLoading} onClick={() => void refreshModels(true)}><RefreshCw size={12} className={modelsLoading ? 'spin' : ''} />刷新模型列表</button></div>
@@ -835,7 +893,7 @@ function Workspace() {
       </div>
       <div className="settings-instructions"><p>启动前在后端 .env 中配置：</p><code>VIDEO_MODE=live<br />VIDEO_API_KEY=你的密钥<br />VIDEO_MODEL=seedance-2.6-official-a<br />VIDEO_RESOLUTION=720p<br />VIDEO_DURATION=10<br />VIDEO_DOWNLOAD_HOSTS=api.huanling.icu</code><p>重启后端生效。已接入幻灵 AI 视频通用协议（/v1/videos/models、/v1/videos/requests、/v1/video-uploads 分块上传）并兼容 MiniMax-H3 旧接口。</p></div><p className="subtle">默认接口：https://api.huanling.icu<br />演示视频带有 LOCAL DEMO 标记，不能代替真实模型效果。</p><div className="dialog-footer"><button className="secondary-button" onClick={async () => { try { setConfig(await get('/api/config')); await refreshModels(true); } catch { notify('无法连接服务'); } }}><RefreshCw size={14} />刷新状态与模型</button><button className="primary-button" onClick={() => setShowSettings(false)}>回到创作</button></div></Dialog>}
     {showHelp && <Dialog title="画布操作指南" onClose={() => setShowHelp(false)}><div className="help-list"><p><strong>新增镜头</strong>点击画布右上角「＋新增镜头」或左侧「加镜头」。新卡片会自动定位，填写提示词后点击卡内「生成」。</p><p><strong>移动与选择</strong>拖动卡片标题或非编辑区域移动。勾选卡片复选框或 Ctrl 点击可多选，Shift 拖动框选。滚轮缩放，拖动画布空白处即可平移（左键、中键和右键均可）。</p><p><strong>三种连接</strong>绿色左右端口连接播放顺序；蓝色端口引用共享文本；紫色端口引用人物、场景或风格图片。点击镜头详情「新增并引用参考图」可以自动连线，再在新卡片上传图片。也可在右侧面板用下拉菜单连接和断开。</p><p><strong>版本与费用</strong>修改输入不自动生成。新版本保留旧结果，选中的版本用于序列预览和整片导出。镜头连线不保证人物一致或无缝衔接。</p><p><strong>快捷键</strong>Ctrl+Z 撤销，Ctrl+Shift+Z 重做，Ctrl+D 复制，Delete 移除。编辑文本时保留原生键盘行为。</p><p><strong>保存与备份</strong>输入停止后自动保存；本地草稿与未确认请求会保留。JSON 备份只含画布，不包含视频文件或密钥。</p></div></Dialog>}
-    {showTasks && <Dialog title="任务与素材" wide onClose={() => setShowTasks(false)}><p className="dialog-note">关闭页面后后台仍会处理已提交任务。移除节点不会删除任务或视频。不同模式的旧任务需在相同模式下恢复。</p><div className="task-list">{runs.map(run => <div className="task-row" key={run.id}><div><strong>{run.snapshot.title} <small>v{run.version} · {run.mode === 'demo' ? '演示' : '真实'}</small></strong><Status run={run} /><p>{run.error || (run.taskId ? `task_id: ${run.taskId}` : '已保存提交快照')}</p>{run.progress != null && !terminal.has(run.status) && <span>{run.progress}%</span>}</div><div className="task-actions">{graph?.nodes.some(n => n.id === run.sceneId) && <button className="text-button" onClick={() => { setFocused(run.sceneId); setShowTasks(false); void flow.fitView({ nodes: [{ id: run.sceneId }], duration: 250, maxZoom: 0.9 }); }}>定位</button>}{run.assetUrl && <a className="secondary-button" href={`${run.assetUrl}?download=true`}><ArrowDownToLine size={14} />下载</a>}{['download_failed', 'download_wait', 'poll_wait'].includes(run.status) && <button className="secondary-button" disabled={busy} onClick={() => void runAction(run)}><RefreshCw size={14} />{run.status === 'poll_wait' ? '继续查询' : '重试下载'}</button>}{run.status === 'uncertain' && <button className="secondary-button" disabled={busy} onClick={() => void runAction(run, true)}>关联 task_id</button>}</div></div>)}{!runs.length && <p className="empty-copy">还没有生成任务。先从一个镜头开始。</p>}</div></Dialog>}
+    {showTasks && <Dialog title="任务与素材" wide onClose={() => setShowTasks(false)}><p className="dialog-note">关闭页面后后台仍会处理已提交任务。移除节点不会删除任务或视频。不同模式的旧任务需在相同模式下恢复。</p><div className="task-list">{runs.map(run => <div className="task-row" key={run.id}><div><strong>{run.snapshot.title} <small>v{run.version} · {run.mode === 'demo' ? '演示' : '真实'}</small></strong><Status run={run} /><p>{run.error || (run.taskId ? `task_id: ${run.taskId}` : '已保存提交快照')}</p>{run.progress != null && !terminal.has(run.status) && <span>{run.progress}%</span>}</div><div className="task-actions">{graph?.nodes.some(n => n.id === run.sceneId) && <button className="text-button" onClick={() => { setFocused(run.sceneId); setShowTasks(false); void flow.fitView({ nodes: [{ id: run.sceneId }], duration: 250, maxZoom: 0.9 }); }}>定位</button>}{run.assetUrl && <a className="secondary-button" href={url(run.assetUrl) + '?download=true'} download><ArrowDownToLine size={14} />下载</a>}{['download_failed', 'download_wait', 'poll_wait'].includes(run.status) && <button className="secondary-button" disabled={busy} onClick={() => void runAction(run)}><RefreshCw size={14} />{run.status === 'poll_wait' ? '继续查询' : '重试下载'}</button>}{run.status === 'uncertain' && <button className="secondary-button" disabled={busy} onClick={() => void runAction(run, true)}>关联 task_id</button>}</div></div>)}{!runs.length && <p className="empty-copy">还没有生成任务。先从一个镜头开始。</p>}</div></Dialog>}
     {referenceTarget && graph && <Dialog title="添加镜头参考图" wide onClose={() => setReferenceScene(null)}>
       <ReferencePicker key={referenceTarget.id} images={graph.nodes.filter(node => node.kind === 'image')} references={imageReferences(graph, referenceTarget.id)}
         limit={config?.referenceImages?.maxCount ?? 9}
@@ -848,10 +906,17 @@ function Workspace() {
         }}
         onNew={() => { setReferenceScene(null); addNode('image', referenceTarget.id); }} />
     </Dialog>}
+    {recoverRun && <Dialog title="关联已有任务" onClose={() => { if (!busy) setRecoverRun(null); }}>
+      <p className="dialog-note">填写在服务商后台核实过的 task_id。此操作只恢复查询，不重新生成。</p>
+      <form onSubmit={e => { e.preventDefault(); if (recoverTaskId.trim()) void submitRunAction(recoverRun, recoverTaskId.trim()); }}>
+        <label>task_id <input aria-label="task_id" value={recoverTaskId} onChange={e => setRecoverTaskId(e.target.value)} disabled={busy} required /></label>
+        <div className="dialog-footer"><button type="button" className="secondary-button" onClick={() => setRecoverRun(null)} disabled={busy}>取消</button><button type="submit" className="primary-button" disabled={busy || !recoverTaskId.trim()}>恢复查询</button></div>
+      </form>
+    </Dialog>}
     {preview && (() => {
       const { node, run } = preview[previewIndex];
       return <Dialog title={'序列预览 · ' + (previewIndex + 1) + ' / ' + preview.length} wide onClose={() => setPreview(null)}>
-        <div className="sequence-player"><video key={run?.id} src={run?.assetUrl || undefined} controls autoPlay playsInline aria-label={node.title}
+        <div className="sequence-player"><video key={run?.id} src={run?.assetUrl ? url(run.assetUrl) : undefined} controls autoPlay playsInline aria-label={node.title}
           onEnded={() => setPreviewIndex(index => Math.min(index + 1, preview.length - 1))} /></div>
         <div className="dialog-footer"><span>{node.title} · v{run?.version}{run?.mode === 'demo' ? ' · 本地演示短片' : ''}</span>
           <div className="button-row">
@@ -867,7 +932,7 @@ function Workspace() {
         <div className="export-details"><strong>{item.title}</strong><span>{item.clips.length} 镜头 · {new Date(item.createdAt * 1000).toLocaleString('zh-CN')}</span>
           <p>{item.clips.map(clip => clip.title + ' v' + clip.version).join(' → ')}</p>{item.error && <p className="warning-copy">{item.error}</p>}
         </div>
-        {item.assetUrl ? <a className="primary-button" href={item.assetUrl + '?download=true'}><ArrowDownToLine size={15} />下载 MP4</a> :
+        {item.assetUrl ? <a className="primary-button" href={url(item.assetUrl) + '?download=true'} download><ArrowDownToLine size={15} />下载 MP4</a> :
           <span className="export-badge">{item.status !== 'failed' && <LoaderCircle size={13} className="spin" />}{exportLabels[item.status]}</span>}
       </article>)}</div>
       {!exports.length && <p className="empty-copy">暂无导出记录。</p>}
@@ -876,10 +941,11 @@ function Workspace() {
 }
 
 function ReferenceEditor({ graph, sceneId, change, connect, kind = 'text' }: { graph: Graph; sceneId: string; change: (next: Graph | ((old: Graph) => Graph)) => void; connect: (edge: CanvasEdge) => void; kind?: 'text' | 'image' }) {
+  const { url } = useApi();
   const [source, setSource] = useState(''), image = kind === 'image';
   const refs = graph.edges.filter(e => e.kind === kind && e.target === sceneId).sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
   function move(index: number, offset: number) { const other = index + offset; if (other < 0 || other >= refs.length) return; const order = [...refs]; [order[index], order[other]] = [order[other], order[index]]; change(g => { order.forEach((edge, i) => { const current = g.edges.find(e => e.id === edge.id); if (current) current.order = i; }); return g; }); }
-  return <><div className={`reference-list ${image ? 'image-reference-list' : ''}`}>{refs.map((edge, index) => { const node = graph.nodes.find(n => n.id === edge.source)!; return <div key={edge.id}><span>{image ? node.imageId ? <img src={`/api/images/${node.imageId}`} alt={node.title} /> : <Layers3 size={18} /> : <Text size={12} />}<span>{image && `${index + 1} · ${imageRoleLabels[node.imageRole || 'character']} · `}{node.title}{image && !node.imageId && <small>待上传</small>}</span></span><div><IconButton title={image ? '图片引用前移' : '引用前移'} disabled={index === 0} onClick={() => move(index, -1)}><ArrowLeft size={11} /></IconButton><IconButton title={image ? '图片引用后移' : '引用后移'} disabled={index === refs.length - 1} onClick={() => move(index, 1)}><ArrowRight size={11} /></IconButton><IconButton title={image ? '断开图片引用' : '断开文本引用'} onClick={() => change(g => ({ ...g, edges: g.edges.filter(e => e.id !== edge.id) }))}><X size={12} /></IconButton></div></div>; })}</div><div className="inline-connect"><select aria-label={image ? '选择要引用的参考图' : '选择要引用的共享文本'} value={source} onChange={e => setSource(e.target.value)}><option value="">{image ? '引用已有参考图…' : '添加共享文本…'}</option>{graph.nodes.filter(n => n.kind === kind && !refs.some(e => e.source === n.id)).map(n => <option value={n.id} key={n.id}>{n.title}</option>)}</select><IconButton title={image ? '连接参考图' : '连接共享文本'} disabled={!source || !graph.nodes.some(n => n.id === source && n.kind === kind) || refs.some(e => e.source === source)} onClick={() => { connect({ id: id(), source, target: sceneId, kind, order: refs.length ? Math.max(...refs.map(e => e.order)) + 1 : 0 }); setSource(''); }}><Plus size={14} /></IconButton></div></>;
+  return <><div className={`reference-list ${image ? 'image-reference-list' : ''}`}>{refs.map((edge, index) => { const node = graph.nodes.find(n => n.id === edge.source)!; return <div key={edge.id}><span>{image ? node.imageId ? <img src={url(`/api/images/${node.imageId}`)} alt={node.title} /> : <Layers3 size={18} /> : <Text size={12} />}<span>{image && `${index + 1} · ${imageRoleLabels[node.imageRole || 'character']} · `}{node.title}{image && !node.imageId && <small>待上传</small>}</span></span><div><IconButton title={image ? '图片引用前移' : '引用前移'} disabled={index === 0} onClick={() => move(index, -1)}><ArrowLeft size={11} /></IconButton><IconButton title={image ? '图片引用后移' : '引用后移'} disabled={index === refs.length - 1} onClick={() => move(index, 1)}><ArrowRight size={11} /></IconButton><IconButton title={image ? '断开图片引用' : '断开文本引用'} onClick={() => change(g => ({ ...g, edges: g.edges.filter(e => e.id !== edge.id) }))}><X size={12} /></IconButton></div></div>; })}</div><div className="inline-connect"><select aria-label={image ? '选择要引用的参考图' : '选择要引用的共享文本'} value={source} onChange={e => setSource(e.target.value)}><option value="">{image ? '引用已有参考图…' : '添加共享文本…'}</option>{graph.nodes.filter(n => n.kind === kind && !refs.some(e => e.source === n.id)).map(n => <option value={n.id} key={n.id}>{n.title}</option>)}</select><IconButton title={image ? '连接参考图' : '连接共享文本'} disabled={!source || !graph.nodes.some(n => n.id === source && n.kind === kind) || refs.some(e => e.source === source)} onClick={() => { connect({ id: id(), source, target: sceneId, kind, order: refs.length ? Math.max(...refs.map(e => e.order)) + 1 : 0 }); setSource(''); }}><Plus size={14} /></IconButton></div></>;
 }
 function ConnectionEditor({ graph, sceneId, connect, disconnect }: { graph: Graph; sceneId: string; connect: (edge: CanvasEdge) => void; disconnect: (id: string) => void }) {
   const [target, setTarget] = useState('');
@@ -887,6 +953,7 @@ function ConnectionEditor({ graph, sceneId, connect, disconnect }: { graph: Grap
   return edge ? <div className="existing-connection"><span><ArrowRight size={14} />{graph.nodes.find(n => n.id === edge.target)?.title}</span><IconButton title="断开镜头顺序" onClick={() => disconnect(edge.id)}><X size={13} /></IconButton></div> : <div className="inline-connect"><select aria-label="选择下一个镜头" value={target} onChange={e => setTarget(e.target.value)}><option value="">选择下一个镜头…</option>{graph.nodes.filter(n => n.kind === 'scene' && n.id !== sceneId).map(n => <option key={n.id} value={n.id}>{n.title}</option>)}</select><IconButton title="连接下一个镜头" disabled={!target || !graph.nodes.some(n => n.id === target)} onClick={() => { connect({ id: id(), source: sceneId, target, kind: 'sequence', order: 0 }); setTarget(''); }}><Link2 size={14} /></IconButton></div>;
 }
 function Versions({ sceneId, graph, runs, choose, action, busy }: { sceneId: string; graph: Graph; runs: Run[]; choose: (run: Run) => void; action: (run: Run, recover?: boolean) => Promise<void>; busy: boolean }) {
+  const { url } = useApi();
   const versions = runs.filter(r => r.sceneId === sceneId);
-  return <div className="versions">{versions.map(run => <div className={`version ${graph.selectedVersions[sceneId] === run.id ? 'chosen' : ''}`} key={run.id}><div className="version-top"><strong>v{run.version}<span>{run.mode === 'demo' ? '演示' : '真实'} · {run.snapshot.payload.model} · {run.snapshot.payload.duration}s</span></strong><Status run={run} /></div><small>{new Date(run.createdAt * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</small>{run.error && <p className="version-error">{run.error}</p>}<details className="snapshot-details"><summary>提交快照</summary><p>{run.snapshot.finalPrompt}</p>{!!run.snapshot.references?.length && <div className="reference-thumbnails snapshot-images">{run.snapshot.references.map((image, i) => <figure key={`${image.nodeId}-${i}`}><img src={image.url} alt={`${image.title} · 此版本参考图`} /><figcaption>{i + 1} · {imageRoleLabels[image.role]} · {image.title}</figcaption></figure>)}</div>}</details><div className="version-actions">{run.assetUrl && <><button onClick={() => choose(run)} disabled={graph.selectedVersions[sceneId] === run.id}>{graph.selectedVersions[sceneId] === run.id ? <><Check size={12} />已选用</> : '选为使用版本'}</button><a aria-label={`下载版本 ${run.version}`} href={`${run.assetUrl}?download=true`}><Download size={14} /></a></>}{['download_failed', 'download_wait', 'poll_wait'].includes(run.status) && <button disabled={busy} onClick={() => void action(run)}><RefreshCw size={12} />{run.status === 'poll_wait' ? '恢复查询' : '重试下载'}</button>}{run.status === 'uncertain' && <button disabled={busy} onClick={() => void action(run, true)}>关联已有 task_id</button>}</div></div>)}{!versions.length && <div className="empty-version"><Layers3 size={23} strokeWidth={1.3} /><p>还没有版本</p><small>生成后会保留每一次的输入与结果。</small></div>}</div>;
+  return <div className="versions">{versions.map(run => <div className={`version ${graph.selectedVersions[sceneId] === run.id ? 'chosen' : ''}`} key={run.id}><div className="version-top"><strong>v{run.version}<span>{run.mode === 'demo' ? '演示' : '真实'} · {run.snapshot.payload.model} · {run.snapshot.payload.duration}s</span></strong><Status run={run} /></div><small>{new Date(run.createdAt * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</small>{run.error && <p className="version-error">{run.error}</p>}<details className="snapshot-details"><summary>提交快照</summary><p>{run.snapshot.finalPrompt}</p>{!!run.snapshot.references?.length && <div className="reference-thumbnails snapshot-images">{run.snapshot.references.map((image, i) => <figure key={`${image.nodeId}-${i}`}><img src={url(image.url)} alt={`${image.title} · 此版本参考图`} /><figcaption>{i + 1} · {imageRoleLabels[image.role]} · {image.title}</figcaption></figure>)}</div>}</details><div className="version-actions">{run.assetUrl && <><button onClick={() => choose(run)} disabled={graph.selectedVersions[sceneId] === run.id}>{graph.selectedVersions[sceneId] === run.id ? <><Check size={12} />已选用</> : '选为使用版本'}</button><a aria-label={`下载版本 ${run.version}`} href={url(run.assetUrl) + '?download=true'} download><Download size={14} /></a></>}{['download_failed', 'download_wait', 'poll_wait'].includes(run.status) && <button disabled={busy} onClick={() => void action(run)}><RefreshCw size={12} />{run.status === 'poll_wait' ? '恢复查询' : '重试下载'}</button>}{run.status === 'uncertain' && <button disabled={busy} onClick={() => void action(run, true)}>关联已有 task_id</button>}</div></div>)}{!versions.length && <div className="empty-version"><Layers3 size={23} strokeWidth={1.3} /><p>还没有版本</p><small>生成后会保留每一次的输入与结果。</small></div>}</div>;
 }

@@ -24,6 +24,7 @@
   - 所有写接口使用稳定 `requestId` 事务幂等去重；断线或服务重启不自动重发计费请求，支持待确认任务人工关联恢复。
   - 默认 `demo` 演示模式生成带 `LOCAL DEMO - NOT AI VIDEO` 标记的本地风景短片，零费用体验全流程。
   - 底部 NLE 时间轴支持拖拽排序、连续预览与本机 FFmpeg 整片拼接导出 MP4。
+- **AI 画布助手（可选，模型 API 由你配置）**：画布右上角「AI 助手」由 Pi coding agent 驱动，读取当前项目并调用受控画布工具来增删、改写和连接节点。只改画布，不自动生成视频；使用模型 API 可能单独计费。配置项和边界见 [AI 画布助手](docs/CANVAS_ASSISTANT.md)。
 
 ![模型目录与清晰度价卡总览](docs/screenshots/ui-live-pricing-settings.png)
 
@@ -87,6 +88,51 @@ Linux / macOS（启动前请先 `export` `.env` 中的 `VIDEO_*` 变量）：
 
 浏览器访问 <http://127.0.0.1:8000> 即可开始创作。开发模式下可另开终端运行 `npm run dev`（<http://127.0.0.1:5173>，API 自动代理到 `8000`）。
 
+### 可选：作为 DeepSeek Harness（DSH）插件使用
+
+安装插件后，DSH 会自动启动和停止本项目的镜织后端；也可以在 DSH 内打开完整画布和 AI 助手。**独立网页、网页版 DSH 和桌面版 DSH 共用同一个后端**，已保存的项目、素材、任务和导出记录立即可见，不需要迁移数据。
+
+插件要求 **DSH `^0.3.0-rc.4`**（0.3.x 系列，需包含 Web GUI 和服务端；当前在 0.3.0-rc.4 的 Windows 桌面版上验收）。插件不是独立的 Python 发行包，所以第一次使用前仍需在这个项目目录完成依赖安装和构建：
+
+```powershell
+# 在项目根目录执行。Python 依赖按上面的“快速开始”创建到 .venv。
+npm install
+npm run build          # 独立网页 dist/
+npm run build:dsh      # 插件客户端 integrations/dsh/dist/client.js
+Copy-Item .env.example .env
+```
+
+编辑 `.env`：
+
+```env
+# 先用本地演示模式跑通画布，不调用付费视频接口
+VIDEO_MODE=demo
+
+# 配置画布 AI 助手（Pi coding agent）。DeepSeek 官方示例：
+CANVAS_AGENT_PROVIDER=deepseek
+CANVAS_AGENT_MODEL=deepseek-flash
+CANVAS_AGENT_API_KEY=你的模型API密钥
+
+# 如果使用其他 OpenAI 兼容的 /v1 接口，填写地址和该服务的模型名：
+# CANVAS_AGENT_BASE_URL=https://your-provider.example/v1
+# CANVAS_AGENT_MODEL=your-model-id
+# CANVAS_AGENT_API_KEY=该服务的密钥
+```
+
+然后在 DSH 中：
+
+1. 打开 **插件 → 添加插件**，选择仓库里的 **`integrations/dsh`** 目录（绝对路径），完成后打开该插件的开关。不要选择仓库根目录，也不要把 `.build/*.tgz` 当作已经带 Python 环境的独立安装包。
+2. 启用插件后不需要再运行 `start.ps1`。DSH 的服务端会自动使用项目 `.venv` 启动镜织后端，并在停用或卸载插件时停止**由它启动的**后端。
+3. 点击 DSH 左侧 **镜织 ShotWeave** 打开画布；关闭左侧栏时可先展开，找不到入口时在 **更多** 中查看。点「返回对话」可回到 DSH 对话。
+4. 在任意项目里点画布右上角 **AI 助手**。它可以新增、修改、删除节点和连接线，修改提示词/参数/项目设定；只改画布，不会自动生成视频。AI 助手需先配置 `CANVAS_AGENT_API_KEY`，模型配置和限制见 [AI 画布助手](docs/CANVAS_ASSISTANT.md)。
+5. 修改 `.env` 或后端代码后，在 **插件** 列表把「镜织 ShotWeave」关掉再打开，即可重启由插件管理的后端，无需重装。视频生成仍沿用后端的配置和确认流程。
+
+> 如果已经手动运行 `start.ps1`（或 uvicorn），插件会直接复用那个兼容后端，**停用插件时不会停止这个外部进程**。要让 DSH 全程管理启停，请先关闭手动启动的服务再启用插件。若 DSH 被强制结束而留下后端子进程，先结束残留进程再重新启用。
+
+更完整的端口、Python/Node 路径、数据目录、强制退出边界和排错见 [DSH 插件使用说明](docs/DSH_PLUGIN.md)；插件目录本身也有 [独立说明](integrations/dsh/README.md)。
+
+![DSH 中的 AI 画布助手](docs/screenshots/canvas-assistant-markdown.png)
+
 ---
 
 ## 本地数据与安全说明
@@ -112,6 +158,8 @@ npm run build
 
 更多技术文档见：
 - [画布控制 API 手册](docs/CANVAS_CONTROL_API.md)
+- [DSH 插件使用说明](docs/DSH_PLUGIN.md)
+- [AI 画布助手（Pi）](docs/CANVAS_ASSISTANT.md)
 - [视频通用协议接入与价卡速查](docs/COMMON_VIDEO_GUIDE.md)
 - [MiniMax-H3 指南](docs/MINIMAX_H3_GUIDE.md)
 - [参考图工作流说明](docs/REFERENCE_IMAGES.md)

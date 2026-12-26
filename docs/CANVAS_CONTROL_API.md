@@ -170,3 +170,17 @@ with httpx.Client(timeout=15) as client:
    - 按 **F5 刷新页面** 并重新打开该项目；
    - 若顶部出现黄色提示条「检测到本地草稿与服务端版本冲突」，点击 **「载入服务端版本」**，即可清掉浏览器旧草稿并显示最新画布。
 3. **只读查看当前状态**：如需在不发请求的情况下查看用户最新保存的项目或任务报错，可直接以只读模式查询 `data/canvas.sqlite3`（`file:data/canvas.sqlite3?mode=ro`）。
+
+---
+
+## 6. AI 画布助手接口
+
+画布助手由本机 Pi coding agent 运行，模型与工具边界见 [CANVAS_ASSISTANT.md](CANVAS_ASSISTANT.md)。这些接口只操作当前画布，不会自动提交视频生成任务。
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/assistant/status` | 返回 `configured`、`provider`、`model`、`endpoint`、`thinkingLevel`、`piVersion` 和配置失败 `reason`；不包含 API Key |
+| `GET /api/assistant/messages?projectId={id}&threadId={thread}` | 返回本项目的对话摘要 `{id, role, content, createdAt}` |
+| `POST /api/assistant/chat` | JSON `{requestId, projectId, threadId, message}`；返回 `text/event-stream`，每个 `data:` 是 `delta` / `tool_start` / `tool_end` / `status` / `done` / `error` 事件 |
+
+`threadId` 为 16–80 位字母、数字、下划线或连字符，同一线程只能属于一个项目。同一线程已有请求执行时返回 409。浏览器断开事件流会终止当前 Pi 子进程；后端超时由 `CANVAS_AGENT_TIMEOUT_SECONDS`（默认 120 秒）控制。模型未配置时返回 503，并在 `detail` 给出缺少的环境变量。

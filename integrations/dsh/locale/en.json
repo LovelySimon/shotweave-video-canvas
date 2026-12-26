@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ShotWeave",
+    "description": "While enabled, DSH starts the local ShotWeave backend and its job queue automatically, and stops only the process it started when the plugin is disabled. An already-running compatible ShotWeave service is reused and left untouched. Uses the project's .venv and .env; install its dependencies and build it first. The standalone web app still works. The in-canvas AI assistant runs on Pi coding agent and needs CANVAS_AGENT_API_KEY in .env; it only edits the canvas and never generates video automatically. Generation requires confirmation and may incur charges in live mode."
+  }
+}

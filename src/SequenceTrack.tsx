@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Film, GripVertical } from 'lucide-react';
 import type { CanvasNode, Run } from './domain';
+import { useApi } from './app-runtime';
 
 export type SequenceClip = { node: CanvasNode; run?: Run; duration: number };
 
@@ -14,6 +15,7 @@ export function SequenceTrack({ clips, focused, onFocus, onMove }: {
   onFocus: (id: string) => void;
   onMove: (source: string, target: string) => void;
 }) {
+  const { url } = useApi();
   const [drag, setDrag] = useState<string | null>(null);
   const [target, setTarget] = useState<string | null>(null);
   const reset = () => { setDrag(null); setTarget(null); };
@@ -53,7 +55,7 @@ export function SequenceTrack({ clips, focused, onFocus, onMove }: {
           }}
           onDragEnd={reset}>
           <span className={'clip-image landscape-' + (index % 3)}>
-            {run?.posterUrl ? <img src={run.posterUrl} alt="" draggable={false} /> : run?.assetUrl ? <Film size={20} /> : <span className="clip-placeholder" />}
+            {run?.posterUrl ? <img src={url(run.posterUrl)} alt="" draggable={false} /> : run?.assetUrl ? <Film size={20} /> : <span className="clip-placeholder" />}
           </span>
           <span className="clip-content">
             <span className="clip-number">{String(index + 1).padStart(2, '0')}<small>{duration}s</small></span>

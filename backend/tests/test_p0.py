@@ -57,7 +57,9 @@ def test_request_id_replays_same_generation_and_rejects_changed_payload(app):
         assert len(client.get("/api/runs", params={"projectId": project["id"]}).json()) == 1
         conflict = client.post("/api/runs", json={"requestId": key, "projectId": project["id"], "revision": 1, "sceneIds": ["s2"]})
         assert conflict.status_code == 409
-        assert "test-secret" not in client.get("/api/config").text
+        config = client.get("/api/config")
+        assert "test-secret" not in config.text
+        assert config.headers["x-shotweave-api"] == "1"
 
 
 def test_snapshot_order_and_immutability_after_edit(app):

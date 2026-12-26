@@ -1,5 +1,44 @@
 # 验证记录
 
+## 2026-12-26：AI 助手 Markdown 渲染
+
+- 变更：新增 `src/AssistantMarkdown.tsx`，引入固定版本 `react-markdown@10.1.0`、`remark-gfm@4.0.1`、`remark-breaks@4.0.0`；助手消息通过 React 元素渲染，用户消息仍按原样显示。表格包在可横向滚动容器内，外链使用新窗口打开；原始 HTML 不进入 DOM。插件版本更新为 0.3.1 并重新安装/重载。
+- `npm test` 32/32 通过。新增组件测试确认二级标题、加粗、行内代码、列表、GFM 表格、代码块和链接分别渲染为正确元素，且 `<script>` 标签只作为文字出现、不会生成脚本节点；原有的聊天保存、SSE 进度和画布刷新测试仍通过。
+- 使用真实本地 Magpie 模型再次在临时后端和无头 Chrome 中以 Markdown 格式请求「画布检查」报告：DOM 出现 `h2`「画布检查」、3 个列表项、6 个表格单元格、`pre code` 中的 `{"shots": 3}`、加粗「阅读提示」，回复文本不含原始 `##` 或 `**`；模型调用 `canvas_read` 后未修改画布，页面无异常。截图：[Markdown 助手回复](screenshots/canvas-assistant-markdown.png)。
+- `npm run build` 与 `npm run build:dsh` 均通过（Vite 对较大的单文件 bundle 给出体积提示，不影响构建或加载）。后端代码本轮未变，沿用上一阶段的 26 项 `pytest` 通过结果。
+- DSH 插件 0.3.1 已重新启用，当前端口 `8000` 的后端 `GET /api/assistant/status` 仍返回 `configured=true`，模型为 `deepseek/deepseek-v4.1-flash`。
+
+## 2026-12-26：Pi AI 画布助手
+
+- 依赖：从 npm 安装维护版 `@earendil-works/pi-coding-agent@1.12.0`（以及其 `typebox` 工具 schema），没有使用已停止维护的旧 `@mariozechner` 包。Pi 只在本机后端生成的临时目录读取模型设置，单轮结束后清理；项目 `.env` 不入库。
+- 自动测试：`npm test` 共 31 项通过；其中 `tests/dsh-assistant.test.mjs` 用模拟 OpenAI-compatible 模型、真实 FastAPI 和真实 Pi 进程验证 4 次工具调用（新增镜头、改标题/提示词、新增共享文本、连接引用）及第二轮会话续写，模型请求的 Authorization 仅包含配置的测试 Key。`tests/assistant-ui.test.tsx` 验证未配置提示，以及保存→流式工具/文字→`onCanvasChanged`→清空输入的交互。`pytest backend/tests -q` 共 26 项通过（新增助手缺 Key、消息按项目/线程隔离等）。
+- 实机模型：本机 DSH 的本地 Magpie 网关 `http://127.0.0.1:3425/v1` 可用 OpenAI-compatible `/chat/completions`，模型 `deepseek/deepseek-v4.1-flash` 可用。已在 `.env` 配置 `CANVAS_AGENT_BASE_URL/MODEL/API_KEY`（本机网关键为占位值）；该 Key/网关特定于本机，用户若要独立长期运行可换为 DeepSeek 或其他 API。
+- 真实模型验收：临时数据目录启动独立后端，发送中文指令新增镜头；实际返回 `canvas_read`→`canvas_add_node` 工具步骤及流式总结，保存后节点标题和提示词正确。随后用无头 Chrome 对真实构建的前端运行完整界面流程：打开三镜头示例→AI 助手→查看已配置模型→发送“改项目标题和第一镜头标题”→工具步骤与回复渲染→两个标题同步出现在画布，无页面异常。截图：[助手就绪](screenshots/canvas-assistant-ready.png)、[助手修改后](screenshots/canvas-assistant-result.png)。模型在一次工具调用上曾失败后自行重读并成功，界面如实显示失败步骤，未隐藏。
+- DSH 集成：构建后的插件 0.3.0 在当前 profile 启用，Host 侧从 DSH 子进程服务启动项目 `.venv` 后端；`GET /api/assistant/status` 返回 `configured=true`、`model=deepseek/deepseek-v4.1-flash`、`piVersion=1.12.0`，侧栏插槽仍激活。重载时 DSH 附带报告另一项 `dsh-remote` 导入警告，未修改该插件。DSH 窗口在本轮验证时处于最小化，未再次截取 DSH 内助手面板；界面流程在共享的同一前端构建中以独立入口验证。
+- 未执行视频生成或导出；未使用真实用户项目改动进行助手验收。所有助手测试数据均在临时目录并在结束后清理。
+
+## 2026-12-26：安装到本机 DSH
+
+- 本机打包版 DSH 0.3.0-rc.4 的运行时目录为空，导致安装器找不到 `primary-runtime/dependencies/pnpm/bin/pnpm.mjs`。从 npm 取回 `pnpm@11.29.1` 并安装到该运行时目录后，`node ...\pnpm\bin\pnpm.mjs --version` 返回 `11.29.1`。
+- 通过 DSH `plugin_manager.install_bundle` 安装本地目录 `integrations/dsh`：结果为 `version: 0.2.0`、`changed: true`、`application: applied`、`warnings: []`。当前桌面 profile 的依赖是指向项目插件目录的符号链接，凭据保持在项目 `.env`。
+- 安装后实际验证：DSH 窗口的侧栏出现「镜织 ShotWeave」；后台 `sidebar.panellist` 与 `main` 两个实时插槽均显示 `shotweave-canvas` 激活。打开后完整渲染镜织首页、模式标记和已有项目列表，未改动任何项目；随后关回对话面板。截图：[插件主页](screenshots/dsh-installed-home.png)（由当前 DSH 窗口读取）。
+- 自动启动证据：端口 `127.0.0.1:8000` 由 DSH 的 `subprocess-local` runner 启动的项目 `.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --no-use-colors` 监听；`GET /api/config` 返回 HTTP 200、识别标头 `1`、`mode=live`、`configured=true`。没有运行生成任务。
+- 边界：为避免打断当前会话，本轮未在桌面界面实际点击停用/卸载或退出 DSH；该路径由自动测试和真实 `LocalSubprocessRuntime`/Cordis 生命周期复验覆盖。DSH 应用升级若重置 `resources\runtime`，需要重新提供 pnpm 入口。
+
+## 2026-12-26：DSH 自动启动和停止后端
+
+- Host 插件改为由 DSH `subprocess` 服务托管后端：`integrations/dsh/index.js` 注册路由和清理 effect，`backend.js` 负责就绪探测、启动、诊断和停止；`bridge.js` 在后端启动中/失败时返回可读的 503，不再把被占用端口透传成笼统的连接失败。
+- 自动测试：`npm test` 28/28 通过。新增的 6 项监督器测试使用临时项目副本、随机端口、真实 FastAPI/uvicorn 演示模式和与 DSH 同接口的进程桩，覆盖：自动启动与停用停止、停用后端口关闭、重新激活读取同一数据、已有独立 ShotWeave 被复用且插件停止时不误杀、端口冲突不启动且返回错误、无效 `VIDEO_MODE` 的启动日志被识别且 API Key 不泄露、启动过程中卸载能取消进程。
+- 真实 DSH 服务复验（本机 DSH 0.3.0-rc.4 的 Electron Node）：直接加载 `@deepseek-ai/dsh-subprocess-local` 的 `LocalSubprocessRuntime`，再以真实 Cordis `Context.plugin()` 加载本插件。确认插件激活后后端 `/api/config` 可用且带兼容标识，fiber dispose 后路由移除且端口关闭；直接监督器同样在 `ctx.subprocess` 下启动和退出成功。复验使用临时项目副本和随机端口，未读取用户 `.env`、未使用真实计费服务。
+- 本轮未修改当前 DSH profile：安装器仍因缺少 `resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs` 无法安装。图形界面的实际启用/停用按钮、退出应用路径仍需修复运行时后验收；以上自动测试与 Cordis 复验覆盖了插件逻辑，不等同于 GUI 端到端验收。
+
+## 2026-12-26：可选 DSH 插件兼容
+
+- 构建：`npm run build` 与 `npm run build:dsh` 均通过，分别输出独立网页和 DSH Client。打包检查共 9 个条目，包含 Host、Client、清单/补丁、双语元数据、图标和许可证，无用户数据或配置。Host/Client JavaScript 语法检查通过。
+- 自动回归：`npm test` 22/22，通过原有领域/中文输入用例，以及新增草稿隔离、待确认请求标识原样回放、认证路由注册/卸载、路径和请求大小限制、拒绝非所有者、视频 Range 与下载头转发等测试。`pytest backend/tests -q` 24/24，通过，环境报告既有 anyio 弃用及 pytest 缓存目录不可写警告。
+- `node --test tests/dsh-smoke.mjs` 2/2：Client 产物可在无 Node 全局的环境内注册并加载共享 React；用随机端口和临时数据目录启动真实 FastAPI，确认独立网页入口及静态资源能加载、代理创建/保存后独立 API 能读到同一项目、同一个生成 `requestId` 重放只有一个任务、本地演示归档后通过代理取到 MP4 `206` 和 PNG 封面。结束后清理临时服务和数据。未使用用户项目、密钥或计费服务。
+- 运行时核对：DSH 0.3.0-rc.4 提供 `sidebar.panellist`、`main` 和认证 HTTP 路由。主 Agent 从源码和构建结果检查了入口、返回对话、连接失败反馈、窄面板适配及样式作用域；未代替实际页面验证。安装调用返回 `application: failed`，因为当前 DSH 运行时缺少 `resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs`，并经运行时 Config 检查确认没有该插件条目。未修补安装器或手改 profile；侧栏渲染、语言/主题切换及桌面交互待安装后验收。
+
 ## 2026-12-19：镜头参考图、轨道调序和导出
 
 - 前端 17 项、后端 20 项测试通过，生产构建通过。后端有一条既有 anyio 弃用提示。

@@ -44,6 +44,13 @@ class Store:
                 clips TEXT NOT NULL, status TEXT NOT NULL, error TEXT,
                 created_at REAL NOT NULL, updated_at REAL NOT NULL);
               CREATE INDEX IF NOT EXISTS exports_project ON exports(project_id, created_at DESC);
+              CREATE TABLE IF NOT EXISTS assistant_threads (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, session_file TEXT,
+                created_at REAL NOT NULL, updated_at REAL NOT NULL);
+              CREATE TABLE IF NOT EXISTS assistant_messages (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, project_id TEXT NOT NULL,
+                role TEXT NOT NULL, content TEXT NOT NULL, created_at REAL NOT NULL);
+              CREATE INDEX IF NOT EXISTS assistant_messages_thread ON assistant_messages(thread_id, created_at);
             """)
 
     @contextmanager
