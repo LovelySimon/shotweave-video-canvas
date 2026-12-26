@@ -1,5 +1,10 @@
 # 验证记录
 
+## 2026-12-26：验收方式约定
+
+- 按用户最新要求，之后项目改动使用独立浏览器入口验证，不启用或依赖 DSH 插件；插件保持默认停用，只有需要验证 DSH 集成本身时才临时启用并在完成后停用。
+- 核对本机 DSH desktop profile：`@shotweave/dsh-canvas` 仍在依赖中但不在 `dsh.profile.bundles` 启用列表，端口 `8000` 无监听。现有独立网页与后端代码不受影响。
+
 ## 2026-12-26：AI 助手 Markdown 渲染
 
 - 变更：新增 `src/AssistantMarkdown.tsx`，引入固定版本 `react-markdown@10.1.0`、`remark-gfm@4.0.1`、`remark-breaks@4.0.0`；助手消息通过 React 元素渲染，用户消息仍按原样显示。表格包在可横向滚动容器内，外链使用新窗口打开；原始 HTML 不进入 DOM。插件版本更新为 0.3.1 并重新安装/重载。
