@@ -76,6 +76,31 @@ test('assistant Markdown renders headings, lists, code, tables and safe links as
   cleanup();
 });
 
+test('assistant Markdown never creates image elements or clickable unsafe links', () => {
+  const markdown = [
+    '![外链追踪像素](https://tracker.invalid/pixel.png)',
+    '',
+    '[危险脚本](javascript:alert(1))',
+    '',
+    '[内嵌数据](data:text/html,<script>alert(1)</script>)',
+    '',
+    '[相对路径](/api/private)',
+    '',
+    '[正常链接](http://example.com/a)',
+    '',
+    '<img src="https://tracker.invalid/raw.png">',
+  ].join('\n');
+  const view = render(createElement(AssistantMarkdown, { content: markdown }));
+  assert.equal(view.container.querySelector('img'), null);
+  assert.equal(view.container.querySelector('[src]'), null);
+  const links = Array.from(view.container.querySelectorAll('a'));
+  assert.deepEqual(links.map(link => link.getAttribute('href')), ['http://example.com/a']);
+  assert.match(view.container.textContent || '', /图片未自动加载：外链追踪像素/);
+  assert.match(view.container.textContent || '', /危险脚本/);
+  assert.match(view.container.textContent || '', /<img src=/);
+  cleanup();
+});
+
 test('AI assistant saves first, streams tool progress and reply, and asks the canvas to refresh', async () => {
   const order: string[] = [];
   let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -86,6 +111,7 @@ test('AI assistant saves first, streams tool progress and reply, and asks the ca
     const body = JSON.parse(String(init?.body));
     assert.equal(body.message, '帮我加一个镜头');
     assert.equal(body.projectId, 'project-stream');
+    assert.equal(body.writeMode, 'edit');
     assert.match(body.threadId, /^[a-zA-Z0-9_-]{16,80}$/);
     assert.ok(body.requestId);
     order.push('fetch');
@@ -102,6 +128,9 @@ test('AI assistant saves first, streams tool progress and reply, and asks the ca
     })));
   await waitFor(() => { assert.match(view.container.textContent || '', /mock-model/); });
   const input = view.getByLabelText('告诉 AI 助手要如何修改画布') as HTMLTextAreaElement;
+  const permission = view.getByLabelText('本轮画布权限') as HTMLSelectElement;
+  assert.equal(permission.value, 'read_only');
+  fireEvent.change(permission, { target: { value: 'edit' } });
   fireEvent.change(input, { target: { value: '帮我加一个镜头' } });
   await act(async () => { fireEvent.click(view.getByRole('button', { name: '发送' })); });
   await waitFor(() => { assert.equal(order[0], 'save'); assert.equal(order[1], 'fetch'); });
@@ -118,5 +147,65 @@ test('AI assistant saves first, streams tool progress and reply, and asks the ca
   assert.ok(order.indexOf('save') < order.indexOf('fetch'));
   assert.equal(closeCalls, 0);
   assert.equal((view.getByLabelText('告诉 AI 助手要如何修改画布') as HTMLTextAreaElement).value, '');
+  assert.equal((view.getByLabelText('本轮画布权限') as HTMLSelectElement).value, 'read_only');
+  cleanup();
+});
+
+test('delete approval requires a separate user click and keeps a stable requestId on retry', async () => {
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
+  let chatSent!: () => void;
+  const chatReady = new Promise<void>(resolve => { chatSent = resolve; });
+  let failDecision = true;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    const body = JSON.parse(String(init?.body));
+    calls.push({ url: path, body });
+    if (path.endsWith('/api/assistant/chat')) {
+      assert.equal(body.writeMode, 'edit');
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (path.includes('/api/assistant/approvals/')) {
+      if (failDecision) { failDecision = false; throw new Error('network interrupted'); }
+      return new Response(JSON.stringify({
+        approval: { id: bodyId, projectId: 'project-approval', threadId: 'thread', nodeId: 'scene-1', nodeTitle: '镜头 01',
+          nodeKind: 'scene', expectedRevision: 2, edgeCount: 1, status: 'approved', createdAt: 1, decidedAt: 2 },
+        changed: true, revision: 3,
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error('unexpected fetch ' + path);
+  }) as typeof fetch;
+  const bodyId = 'approval-1';
+  let syncCalls = 0;
+  const status = { configured: true, provider: 'shotweave', model: 'mock-model', piVersion: '1.12.0' };
+  const view = render(createElement(ApiContext.Provider, { value: api(status) as never },
+    createElement(CanvasAssistant, {
+      projectId: 'project-approval', onBeforeSend: async () => {}, onCanvasChanged: async () => { syncCalls++; }, onClose: () => {},
+    })));
+  await waitFor(() => { assert.match(view.container.textContent || '', /mock-model/); });
+  fireEvent.change(view.getByLabelText('本轮画布权限'), { target: { value: 'edit' } });
+  fireEvent.change(view.getByLabelText('告诉 AI 助手要如何修改画布'), { target: { value: '删除第一个镜头' } });
+  await act(async () => { fireEvent.click(view.getByRole('button', { name: '发送' })); chatSent(); });
+  const encoder = new TextEncoder();
+  await act(async () => {
+    controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'approval', approval: {
+      id: bodyId, projectId: 'project-approval', threadId: 'thread', nodeId: 'scene-1', nodeTitle: '镜头 01', nodeKind: 'scene',
+      expectedRevision: 2, edgeCount: 1, status: 'pending', createdAt: 1, decidedAt: null,
+    } })}\n\n`));
+    controller.enqueue(encoder.encode('data: {"type":"done","text":"已提交删除申请，尚未删除"}\n\n'));
+    controller.close();
+  });
+  await waitFor(() => { assert.ok(view.getByRole('button', { name: '确认删除' })); });
+  assert.equal(calls.filter(call => call.url.includes('/approvals/')).length, 0);
+  await act(async () => { fireEvent.click(view.getByRole('button', { name: '确认删除' })); });
+  await waitFor(() => { assert.match(view.container.textContent || '', /network interrupted/); });
+  await act(async () => { fireEvent.click(view.getByRole('button', { name: '确认删除' })); });
+  await waitFor(() => { assert.equal(syncCalls, 2); });
+  const decisions = calls.filter(call => call.url.includes('/approvals/'));
+  assert.equal(decisions.length, 2);
+  assert.equal(decisions[0].body.requestId, decisions[1].body.requestId);
+  assert.equal(decisions[0].body.decision, 'approve');
+  assert.match(decisions[0].url, /\/api\/assistant\/approvals\/approval-1\/decision$/);
   cleanup();
 });

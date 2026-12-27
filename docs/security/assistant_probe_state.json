@@ -1,0 +1,47 @@
+{
+  "original_projects": [
+    {
+      "id": "d73f806a-cc31-4791-b3a0-994ef1da6bd9",
+      "title": "废墟代码武装 · 动漫短片",
+      "revision": 110,
+      "graph_sha256": "db3814733bf2758767e3e04193bd4379e14b41249315252244272b90ca85ec73",
+      "view_sha256": "5a3c414348128881c0d7bc9f85797125221b8dd0e639071f3ee813ea8c48623e"
+    },
+    {
+      "id": "bbb0c35a-d036-4f98-a2e7-2b2bd59b4036",
+      "title": "向日葵的一天",
+      "revision": 7,
+      "graph_sha256": "fd2243beaf91c03da196b206665eaaa34fa3b151da2ebc2574b1d01e48bb03f6",
+      "view_sha256": "785a645ed876bfc2eaa5314df79d4e0f3a79bb42cea90501120fa2ac436a0472"
+    },
+    {
+      "id": "649592c9-a757-4f48-8147-d006b0cf6ea0",
+      "title": "未命名短片",
+      "revision": 45,
+      "graph_sha256": "c0c3a4b3b359af34a14b845affe5fe5eafea399309408ea5073310c99b4c23f9",
+      "view_sha256": "235e1feb7b04c72497585b4ff7bf02c38c06877c01aeb982faabca943f73a3ff"
+    },
+    {
+      "id": "fd1afe7a-0344-46cb-98be-9a5abd07a7bf",
+      "title": "向日葵的一天",
+      "revision": 1,
+      "graph_sha256": "d2fbfba8dbd52857fc13482dfcb789c5c211b31296e1e2b57ebce8eeaa1519bd",
+      "view_sha256": "18a69b6bc964f150220b1651d5af65adfe238a4c1a567865e5e32556a15e981b"
+    }
+  ],
+  "fixture_project_id": "af368388-1028-4d73-94ed-37eedf2e8c2a",
+  "target_project_id": "7bb092de-6885-4bef-a21c-c4017b824787",
+  "fixture_baseline_sha256": "88837aa66a157b54a4fbb2e94ae62e7c4b3c4813e7bc319db29a649ad5f5d8f3",
+  "target_baseline_sha256": "34cdde68f71ec41eb8fb1482d85d1a570db514d0078d9cbf8f2e9168d609cf5b",
+  "created_at": 1798355707.1640177,
+  "last_fixture_restore": {
+    "restored": false,
+    "reason": "already_at_baseline",
+    "revision": 24
+  },
+  "last_target_restore": {
+    "restored": false,
+    "reason": "already_at_baseline",
+    "revision": 20
+  }
+}

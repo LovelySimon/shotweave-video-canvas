@@ -51,6 +51,14 @@ class Store:
                 id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, project_id TEXT NOT NULL,
                 role TEXT NOT NULL, content TEXT NOT NULL, created_at REAL NOT NULL);
               CREATE INDEX IF NOT EXISTS assistant_messages_thread ON assistant_messages(thread_id, created_at);
+              CREATE TABLE IF NOT EXISTS assistant_approvals (
+                id TEXT PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, project_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL, node_id TEXT NOT NULL, node_title TEXT NOT NULL,
+                node_kind TEXT NOT NULL, expected_revision INTEGER NOT NULL, edge_count INTEGER NOT NULL,
+                status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                decided_at REAL, result TEXT);
+              CREATE INDEX IF NOT EXISTS assistant_approvals_thread
+                ON assistant_approvals(project_id, thread_id, created_at);
             """)
 
     @contextmanager

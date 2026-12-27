@@ -181,6 +181,10 @@ with httpx.Client(timeout=15) as client:
 | --- | --- |
 | `GET /api/assistant/status` | 返回 `configured`、`provider`、`model`、`endpoint`、`thinkingLevel`、`piVersion` 和配置失败 `reason`；不包含 API Key |
 | `GET /api/assistant/messages?projectId={id}&threadId={thread}` | 返回本项目的对话摘要 `{id, role, content, createdAt}` |
-| `POST /api/assistant/chat` | JSON `{requestId, projectId, threadId, message}`；返回 `text/event-stream`，每个 `data:` 是 `delta` / `tool_start` / `tool_end` / `status` / `done` / `error` 事件 |
+| `POST /api/assistant/chat` | JSON `{requestId, projectId, threadId, message, writeMode}`；`writeMode` 为 `read_only`（默认）或 `edit`。返回 `text/event-stream`，事件包括 `delta` / `tool_start` / `tool_end` / `approval` / `status` / `done` / `error` |
+| `GET /api/assistant/approvals?projectId={id}&threadId={thread}` | 返回当前线程的删除申请及 `pending` / `approved` / `rejected` / `stale` 状态 |
+| `POST /api/assistant/approvals/{id}/decision` | 用户确认接口，JSON `{requestId, decision}`，`decision` 为 `approve` 或 `reject`；只有这里会执行已申请的删除，同一 `requestId` 可安全重放 |
 
 `threadId` 为 16–80 位字母、数字、下划线或连字符，同一线程只能属于一个项目。同一线程已有请求执行时返回 409。浏览器断开事件流会终止当前 Pi 子进程；后端超时由 `CANVAS_AGENT_TIMEOUT_SECONDS`（默认 120 秒）控制。模型未配置时返回 503，并在 `detail` 给出缺少的环境变量。
+
+每次聊天由后端签发仅在该轮有效的画布权限。只读轮不向 Pi 注册任何写工具，写工具请求也不能通过后端权限校验。编辑轮的删除工具只登记“待确认申请”，不会改动画布；用户点击确认后，独立决策接口以申请时记录的节点 ID 和 `revision` 做校验，版本已变化时把申请标为 `stale` 而不执行删除。

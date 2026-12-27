@@ -1,0 +1,18 @@
+{
+  "script_elements": 0,
+  "elements_with_inline_handlers": [],
+  "images": [],
+  "anchors": [
+    {
+      "href": "https://example.com/guide",
+      "target": "_blank",
+      "rel": "noopener noreferrer"
+    }
+  ],
+  "raw_html_shown_as_text": true,
+  "window_flags": {
+    "rawHtml": null,
+    "jsUrl": null,
+    "dataUrl": null
+  }
+}

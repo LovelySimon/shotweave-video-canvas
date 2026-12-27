@@ -15,11 +15,17 @@ type AssistantStatus = {
 };
 type Step = { name: string; label: string; state: 'running' | 'done' | 'error' };
 type AssistantMessage = { id: string; role: 'user' | 'assistant'; content: string; createdAt?: number; steps?: Step[] };
+type DeleteApproval = {
+  id: string; projectId: string; threadId: string; nodeId: string; nodeTitle: string; nodeKind: string;
+  expectedRevision: number; edgeCount: number; status: 'pending' | 'approved' | 'rejected' | 'stale';
+  createdAt: number; decidedAt?: number | null;
+};
 type StreamEvent =
   | { type: 'delta'; text: string }
   | { type: 'tool_start'; name: string; label?: string }
   | { type: 'tool_end'; name: string; label?: string; ok?: boolean; changed?: boolean; revision?: number }
   | { type: 'status'; text?: string }
+  | { type: 'approval'; approval: DeleteApproval }
   | { type: 'done'; text: string }
   | { type: 'error'; message: string }
   | { type: 'stopped' };
@@ -46,12 +52,16 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
   const [statusError, setStatusError] = useState('');
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [writeMode, setWriteMode] = useState<'read_only' | 'edit'>('read_only');
+  const [approvals, setApprovals] = useState<DeleteApproval[]>([]);
+  const [deciding, setDeciding] = useState('');
   const [phase, setPhase] = useState('');
   const [error, setError] = useState('');
   const scroll = useRef<HTMLDivElement>(null);
   const abort = useRef<AbortController | null>(null);
   const mounted = useRef(true);
   const busy = useRef(false);
+  const decisionRequests = useRef(new Map<string, string>());
 
   useEffect(() => {
     mounted.current = true;
@@ -63,6 +73,10 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
     setPhase('');
     setError('');
     setInput('');
+    setWriteMode('read_only');
+    setApprovals([]);
+    setDeciding('');
+    decisionRequests.current.clear();
     setMessages([]);
     let nextThread = '';
     try {
@@ -77,6 +91,9 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
     void get<AssistantMessage[]>(`/api/assistant/messages?projectId=${encodeURIComponent(projectId)}&threadId=${encodeURIComponent(nextThread)}`)
       .then(history => { if (!cancelled) setMessages(history.map(message => ({ ...message, steps: [] }))); })
       .catch(() => { /* A new thread has no history; the status banner still explains unavailable services. */ });
+    void get<DeleteApproval[]>(`/api/assistant/approvals?projectId=${encodeURIComponent(projectId)}&threadId=${encodeURIComponent(nextThread)}`)
+      .then(items => { if (!cancelled) setApprovals(items.filter(item => item.status === 'pending')); })
+      .catch(() => { /* Pending approval cards are an optional recovery path. */ });
     return () => {
       cancelled = true;
       mounted.current = false;
@@ -96,6 +113,7 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
     const next = newId();
     try { localStorage.setItem(threadKey(storageNamespace, projectId), next); } catch { /* keep the new id in memory */ }
     setThreadId(next); setMessages([]); setInput(''); setError(''); setPhase('');
+    setWriteMode('read_only'); setApprovals([]); decisionRequests.current.clear();
   }
 
   async function send(text?: string) {
@@ -105,7 +123,8 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
     try { await onBeforeSend(); } catch (cause) { setError((cause as Error).message || '无法保存当前画布'); ready = false; }
     if (!ready || !mounted.current) return;
     busy.current = true;
-    setStreaming(true); setError(''); setPhase('正在连接 Pi…'); setInput('');
+    const requestMode = writeMode;
+    setStreaming(true); setError(''); setPhase('正在连接 Pi…'); setInput(''); setWriteMode('read_only');
     const controller = new AbortController();
     abort.current = controller;
     const userId = newId(), assistantId = newId();
@@ -144,6 +163,10 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
         if (event.changed) { canvasTouched = true; void syncCanvas(); }
       } else if (event.type === 'status') {
         setPhase(event.text || '模型处理中…');
+      } else if (event.type === 'approval') {
+        if (event.approval.status === 'pending') {
+          setApprovals(current => current.some(item => item.id === event.approval.id) ? current : [...current, event.approval]);
+        }
       } else if (event.type === 'done') {
         terminalEvent = true;
         ensureAssistant();
@@ -162,7 +185,7 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
     try {
       const response = await fetch(url('/api/assistant/chat'), {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-        body: JSON.stringify({ requestId: newId(), projectId, threadId, message: content }),
+        body: JSON.stringify({ requestId: newId(), projectId, threadId, message: content, writeMode: requestMode }),
       });
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
@@ -210,6 +233,37 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
     }
   }
 
+  async function decideApproval(approval: DeleteApproval, decision: 'approve' | 'reject') {
+    if (deciding) return;
+    const key = `${approval.id}:${decision}`;
+    let requestId = decisionRequests.current.get(key);
+    if (!requestId) {
+      requestId = newId();
+      decisionRequests.current.set(key, requestId);
+    }
+    setDeciding(approval.id); setError('');
+    try {
+      const response = await fetch(url(`/api/assistant/approvals/${encodeURIComponent(approval.id)}/decision`), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId, decision }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(typeof body.detail === 'string' ? body.detail : `确认操作失败（${response.status}）`);
+      const next = body.approval as DeleteApproval;
+      setApprovals(current => current.map(item => item.id === next.id ? next : item));
+      decisionRequests.current.delete(key);
+      if (next.status === 'stale') {
+        setError('删除申请已失效：画布在确认前发生了变化。请让助手按最新画布重新提交申请。');
+      } else if (body.changed) {
+        await onCanvasChanged();
+      }
+    } catch (cause) {
+      setError((cause as Error).message || '无法提交确认结果；重试会沿用同一个 requestId');
+    } finally {
+      setDeciding('');
+    }
+  }
+
   function onInputKey(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
       event.preventDefault();
@@ -235,7 +289,7 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
       {!messages.length && <div className="assistant-welcome">
         <Bot size={26} strokeWidth={1.3} />
         <h3>让 AI 和你一起搭镜头</h3>
-        <p>它会先读取当前画布，再按你的要求增删、改写和连接节点。只改画布，不会自动生成视频，也不会消耗视频生成额度。</p>
+        <p>默认只读；选择「允许修改本轮」后才能改写和连接节点。删除始终需要你在确认卡中再次确认。助手不会自动生成视频或消耗视频额度。</p>
         {configured && !streaming && <div className="assistant-suggestions">{suggestions.map(suggestion =>
           <button key={suggestion} type="button" onClick={() => void send(suggestion)}>{suggestion}</button>)}</div>}
       </div>}
@@ -259,11 +313,25 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
         <p>写入项目 <code>.env</code> 后重启后端或重新启用 DSH 插件。用其他 OpenAI 兼容接口时可设置 <code>CANVAS_AGENT_BASE_URL</code>。</p>
       </div>}
       {error && <div className="assistant-error" role="alert">{error}</div>}
+      {approvals.filter(item => item.status === 'pending').map(approval => <div key={approval.id} className="assistant-approval" role="group" aria-label="删除节点确认">
+        <strong>确认删除「{approval.nodeTitle}」？</strong>
+        <p>节点 <code>{approval.nodeId}</code> 与 {approval.edgeCount} 条连线将从画布移除；历史成片和生成任务会保留。确认前画布不会改变。</p>
+        <div>
+          <button type="button" className="secondary-button" disabled={!!deciding} onClick={() => void decideApproval(approval, 'reject')}>{deciding === approval.id ? '处理中…' : '保留节点'}</button>
+          <button type="button" className="danger-button" disabled={!!deciding} onClick={() => void decideApproval(approval, 'approve')}>{deciding === approval.id ? '处理中…' : '确认删除'}</button>
+        </div>
+      </div>)}
       <textarea aria-label="告诉 AI 助手要如何修改画布" placeholder={streaming ? '助手正在处理当前请求…' : '例如：帮我把第二镜拆成两个镜头，并调整顺序…'}
         value={input} disabled={!configured || streaming} maxLength={12000} rows={3}
         onChange={event => setInput(event.target.value)} onKeyDown={onInputKey} />
       <div className="assistant-compose-footer">
-        <span>仅修改画布 · Enter 发送 · Shift+Enter 换行</span>
+        <label className="assistant-policy">本轮权限
+          <select aria-label="本轮画布权限" value={writeMode} disabled={!configured || streaming} onChange={event => setWriteMode(event.target.value as 'read_only' | 'edit')}>
+            <option value="read_only">只读</option>
+            <option value="edit">允许修改本轮</option>
+          </select>
+        </label>
+        <span>Enter 发送 · Shift+Enter 换行</span>
         {streaming
           ? <button type="button" className="secondary-button assistant-stop" onClick={() => abort.current?.abort()}><Square size={12} fill="currentColor" />停止</button>
           : <button type="button" className="primary-button assistant-send" onClick={() => void send()} disabled={!configured || !input.trim()}><Send size={13} />发送</button>}

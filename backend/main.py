@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import time
 import uuid
 import re
@@ -17,7 +18,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .config import Settings
 from . import assistant
 from .exports import ExportWorker, public_export
-from .models import AssistantChat, CreateExport, CreateProject, Generate, Graph, Mutation, RecoverTask, SaveProject, UploadImage
+from .models import (
+    AssistantApprovalDecision, AssistantChat, AssistantDeleteRequest, CreateExport, CreateProject,
+    Generate, Graph, Mutation, RecoverTask, SaveProject, UploadImage,
+)
 from .images import decode_reference, extract_last_frame_png, public_image
 from .provider import LEGACY_H3_MODELS, LEGACY_H3_RESOLUTIONS, Provider, default_model_options, model_protocol
 from .store import Conflict, Store
@@ -53,7 +57,19 @@ def create_app(settings: Settings | None = None, transport=None):
     app = FastAPI(title="镜织 ShotWeave · 视频画布", lifespan=lifespan)
     app.state.store, app.state.settings = store, settings
     assistant_in_flight: set[str] = set()
+    assistant_policies: dict[str, dict] = {}
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+
+    def assistant_policy(request: Request, *, project_id: str, edit: bool = False) -> dict:
+        token = request.headers.get("x-shotweave-assistant-policy", "")
+        policy = assistant_policies.get(token)
+        if not token or not policy or time.time() >= policy["expiresAt"]:
+            if token:
+                assistant_policies.pop(token, None)
+            raise HTTPException(403, "助手本轮权限已失效，请重新发送请求")
+        if policy["projectId"] != project_id or (edit and policy["writeMode"] != "edit"):
+            raise HTTPException(403, "助手本轮权限不允许执行此画布操作")
+        return policy
 
     @app.middleware("http")
     async def local_requests(request: Request, call_next):
@@ -74,6 +90,12 @@ def create_app(settings: Settings | None = None, transport=None):
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; "
+            "connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; "
+            "form-action 'self'; worker-src 'self' blob:"
+        )
         if request.url.path.startswith("/api"):
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-ShotWeave-API"] = "1"
@@ -121,10 +143,19 @@ def create_app(settings: Settings | None = None, transport=None):
             raise HTTPException(409, "此对话正在处理上一条请求，请等待完成或先停止。")
         assistant.ensure_thread(store, body.projectId, body.threadId)
         assistant_in_flight.add(body.threadId)
+        now = time.time()
+        for token in [key for key, value in assistant_policies.items() if now >= value["expiresAt"]]:
+            assistant_policies.pop(token, None)
+        policy_token = secrets.token_urlsafe(32)
+        assistant_policies[policy_token] = {
+            "projectId": body.projectId, "threadId": body.threadId, "writeMode": body.writeMode,
+            "expiresAt": now + settings.agent_timeout + 30,
+        }
         try:
             assistant.add_message(store, body.threadId, body.projectId, "user", body.message)
         except BaseException:
             assistant_in_flight.discard(body.threadId)
+            assistant_policies.pop(policy_token, None)
             raise
         api_base_url = str(request.base_url).rstrip("/")
 
@@ -132,15 +163,44 @@ def create_app(settings: Settings | None = None, transport=None):
             try:
                 async for event in assistant.stream_assistant(
                     settings=settings, store=store, project_id=body.projectId, thread_id=body.threadId,
-                    message=body.message, api_base_url=api_base_url,
+                    message=body.message, api_base_url=api_base_url, write_mode=body.writeMode,
+                    policy_token=policy_token,
                 ):
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             finally:
                 assistant_in_flight.discard(body.threadId)
+                assistant_policies.pop(policy_token, None)
 
         return StreamingResponse(events(), media_type="text/event-stream", headers={
             "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
         })
+
+    @app.post("/api/assistant/tool/delete-requests")
+    def assistant_request_deletion(body: AssistantDeleteRequest, request: Request):
+        policy = assistant_policy(request, project_id=body.projectId, edit=True)
+        try:
+            return assistant.request_node_deletion(
+                store, project_id=body.projectId, thread_id=policy["threadId"],
+                node_id=body.nodeId, request_id=body.requestId,
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/assistant/approvals")
+    def assistant_approvals(projectId: str, threadId: str):
+        project_or_404(projectId)
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{16,80}", threadId):
+            raise HTTPException(422, "对话标识无效")
+        return assistant.approvals(store, projectId, threadId)
+
+    @app.post("/api/assistant/approvals/{approval_id}/decision")
+    def assistant_approval_decision(approval_id: str, body: AssistantApprovalDecision):
+        try:
+            return assistant.decide_approval(store, approval_id, body.decision, body.requestId)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     @app.get("/api/models")
     async def list_models(refresh: bool = False):
@@ -222,7 +282,9 @@ def create_app(settings: Settings | None = None, transport=None):
         return project_or_404(project_id)
 
     @app.put("/api/projects/{project_id}")
-    def save(project_id: str, body: SaveProject):
+    def save(project_id: str, body: SaveProject, request: Request):
+        if request.headers.get("x-shotweave-assistant-policy"):
+            assistant_policy(request, project_id=project_id, edit=True)
         with store.transaction() as db:
             fingerprint, previous = store.replay(db, body.requestId, {"op": "save", "id": project_id, **body.model_dump()})
             if previous is not None:

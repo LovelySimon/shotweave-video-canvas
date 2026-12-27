@@ -69,6 +69,23 @@ function startMockModel() {
       finish('stop');
       return;
     }
+    if (prompt.includes('只读尝试修改')) {
+      if (toolResults.length === 0) tool('canvas_add_node', { kind: 'scene', title: '不应写入', prompt: '只读保护' });
+      else {
+        send({ role: 'assistant', content: '当前是只读模式，没有修改画布。' });
+        finish('stop');
+      }
+      return;
+    }
+    if (prompt.includes('申请删除镜头')) {
+      const nodeId = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.exec(prompt)?.[0];
+      if (toolResults.length === 0) tool('canvas_request_delete_node', { nodeId });
+      else {
+        send({ role: 'assistant', content: '已提交删除申请，请你在确认卡中决定；节点尚未删除。' });
+        finish('stop');
+      }
+      return;
+    }
     send({ role: 'assistant', content: '我先改一下画布。' });
     finish('stop');
   });
@@ -124,10 +141,10 @@ test('Pi canvas assistant uses only canvas tools, persists its session, and upda
     body: JSON.stringify({ requestId: crypto.randomUUID(), graph }),
   }).then(response => response.json());
   const threadId = crypto.randomUUID();
-  async function chat(message) {
+  async function chat(message, writeMode = 'edit') {
     const response = await fetch(`${base}/api/assistant/chat`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ requestId: crypto.randomUUID(), projectId: project.id, threadId, message }),
+      body: JSON.stringify({ requestId: crypto.randomUUID(), projectId: project.id, threadId, message, writeMode }),
     });
     assert.equal(response.status, 200, await response.clone().text());
     assert.match(response.headers.get('content-type'), /text\/event-stream/);
@@ -155,4 +172,32 @@ test('Pi canvas assistant uses only canvas tools, persists its session, and upda
   assert.equal(mock.observations.requests, 6); // add, update, add text, connect, final, then one resume turn
   assert.equal(mock.observations.historySeen, true);
   assert.ok(mock.observations.authorization.every(value => value === 'Bearer test-pi-key'));
+
+  const beforeReadOnly = await fetch(`${base}/api/projects/${project.id}`).then(response => response.json());
+  const readOnly = await chat('只读尝试修改画布', 'read_only');
+  // Pi records the model's attempted tool call in progress events, but the tool did not exist
+  // in this turn and no successful canvas write may occur.
+  assert.ok(readOnly.some(event => event.type === 'tool_end' && event.name === 'canvas_add_node' && event.ok === false));
+  assert.ok(!readOnly.some(event => event.type === 'tool_end' && event.changed === true));
+  const afterReadOnly = await fetch(`${base}/api/projects/${project.id}`).then(response => response.json());
+  assert.equal(afterReadOnly.revision, beforeReadOnly.revision);
+  assert.deepEqual(afterReadOnly.graph, beforeReadOnly.graph);
+
+  const pending = await chat(`申请删除镜头 ${scene.id}`, 'edit');
+  const approvalEvent = pending.find(event => event.type === 'approval');
+  assert.equal(approvalEvent?.approval?.status, 'pending');
+  assert.equal(approvalEvent?.approval?.nodeId, scene.id);
+  const afterProposal = await fetch(`${base}/api/projects/${project.id}`).then(response => response.json());
+  assert.equal(afterProposal.revision, afterReadOnly.revision);
+  assert.ok(afterProposal.graph.nodes.some(node => node.id === scene.id));
+  const decision = await fetch(`${base}/api/assistant/approvals/${approvalEvent.approval.id}/decision`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ requestId: crypto.randomUUID(), decision: 'approve' }),
+  }).then(response => response.json());
+  assert.equal(decision.approval.status, 'approved');
+  assert.equal(decision.changed, true);
+  const afterApproval = await fetch(`${base}/api/projects/${project.id}`).then(response => response.json());
+  assert.ok(!afterApproval.graph.nodes.some(node => node.id === scene.id));
+  assert.ok(!afterApproval.graph.edges.some(edge => edge.source === scene.id || edge.target === scene.id));
+  assert.equal(afterApproval.revision, decision.revision);
 });

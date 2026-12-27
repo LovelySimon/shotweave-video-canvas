@@ -14,12 +14,13 @@ import {
   SessionManager,
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
-import { createCanvasTools, TOOL_LABELS, TOOL_NAMES } from './canvas-tools.mjs';
+import { createCanvasTools, TOOL_LABELS } from './canvas-tools.mjs';
 
 let requestText = '';
 process.stdin.setEncoding('utf8');
 for await (const chunk of process.stdin) requestText += chunk;
 const input = JSON.parse(requestText);
+const writeMode = input.policy?.mode === 'edit' ? 'edit' : 'read_only';
 const emit = event => process.stdout.write(JSON.stringify(event) + '\n');
 const clean = error => String(error?.message || error || '未知错误').replaceAll(input.model?.apiKey || '\u0000', '***').slice(0, 1800);
 const systemPrompt = [
@@ -33,6 +34,9 @@ const systemPrompt = [
   '4. 不要调用任何生成、上传、删除成片或计费操作。你只能调整画布文字、节点、连线与参数。用户想生成视频时，告知用户在画布中确认并点击「生成」。',
   '5. 工具失败（包括版本冲突）时如实说明，读取最新画布后再决定；不要声称已保存不存在的改动。',
   '6. 修改完成时用简洁中文总结实际改动和后续建议；没有改动时也要明确说明。',
+  writeMode === 'edit'
+    ? '7. 本轮允许普通画布编辑，但删除只能调用 canvas_request_delete_node 提交待确认申请。工具返回申请后还没有删除；必须告诉用户到确认卡中自行确认，绝不能声称节点已删除。'
+    : '7. 本轮是只读模式。只使用 canvas_read 和 canvas_options；如果用户要求修改或删除，说明需要用户在发送区选择「允许修改本轮」后另行发送。',
 ].join('\n');
 
 let session;
@@ -104,10 +108,11 @@ try {
   const sessionManager = input.sessionFile
     ? SessionManager.open(input.sessionFile, input.sessionDir, input.workDir)
     : SessionManager.create(input.workDir, input.sessionDir);
-  const tools = createCanvasTools({ apiBaseUrl: input.apiBaseUrl, projectId: input.projectId });
+  const policy = { mode: writeMode, token: String(input.policy?.token || '') };
+  const tools = createCanvasTools({ apiBaseUrl: input.apiBaseUrl, projectId: input.projectId, policy });
   const created = await createAgentSession({
     cwd: input.workDir, agentDir: runDirectory, model, thinkingLevel: input.model.thinkingLevel || 'off',
-    modelRuntime: runtime, resourceLoader, tools: TOOL_NAMES, customTools: tools,
+    modelRuntime: runtime, resourceLoader, tools: tools.map(tool => tool.name), customTools: tools,
     sessionManager, settingsManager: SettingsManager.inMemory({
       compaction: { enabled: false }, retry: { enabled: true, maxRetries: 1 },
     }),
@@ -124,6 +129,7 @@ try {
         type: 'tool_end', name: event.toolName, label: TOOL_LABELS[event.toolName] || event.toolName,
         ok: !event.isError, changed: Boolean(details.changed), revision: details.revision,
       });
+      if (!event.isError && details.approval) emit({ type: 'approval', approval: details.approval });
     } else if (event.type === 'auto_retry_start') {
       emit({ type: 'status', text: '模型服务暂时失败，正在重试…' });
     }

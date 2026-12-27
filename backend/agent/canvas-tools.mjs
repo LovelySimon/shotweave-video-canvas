@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Type } from 'typebox';
 
 export const TOOL_LABELS = {
@@ -6,7 +6,7 @@ export const TOOL_LABELS = {
   canvas_options: '查看视频模型参数',
   canvas_add_node: '新增节点',
   canvas_update_node: '修改节点',
-  canvas_delete_node: '删除节点',
+  canvas_request_delete_node: '申请删除节点（需确认）',
   canvas_connect: '连接节点',
   canvas_disconnect: '断开连线',
   canvas_set_project: '修改项目设定',
@@ -39,9 +39,11 @@ function autoPosition(graph, kind) {
   return { x, y };
 }
 
-export function createCanvasTools({ apiBaseUrl, projectId }) {
+export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
   const base = String(apiBaseUrl).replace(/\/+$/, '');
   const projectUrl = `${base}/api/projects/${encodeURIComponent(projectId)}`;
+  const writeMode = policy?.mode === 'edit' ? 'edit' : 'read_only';
+  const policyToken = String(policy?.token || '');
 
   async function request(url, options = {}) {
     const response = await fetch(url, options);
@@ -64,7 +66,10 @@ export function createCanvasTools({ apiBaseUrl, projectId }) {
     const outcome = await mutate(graph) ?? {};
     const saved = await request(projectUrl, {
       method: 'PUT',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        'x-shotweave-assistant-policy': policyToken,
+      },
       body: JSON.stringify({ requestId: randomUUID(), revision: current.revision, graph }),
       signal,
     });
@@ -186,20 +191,23 @@ export function createCanvasTools({ apiBaseUrl, projectId }) {
       },
     },
     {
-      name: 'canvas_delete_node', label: '删除节点',
-      description: '按节点 ID 删除一个节点，并同步移除与它相连的连线、选用版本引用；历史生成版本、成片和素材不会删除。只应在用户明确要求移除节点时使用。',
-      promptSnippet: 'canvas_delete_node：按 ID 删除节点及其连线（保留历史成片）',
+      name: 'canvas_request_delete_node', label: '申请删除节点（需确认）',
+      description: '按节点 ID 提交删除申请。这个工具不会删除任何内容；后端会记录目标节点、受影响的连线和当前版本，用户必须在画布中单独点击确认后才会删除。只应在用户明确要求移除节点时使用。',
+      promptSnippet: 'canvas_request_delete_node：提交待用户确认的节点删除申请，不会立即删除',
       parameters: Type.Object({ nodeId: Type.String() }),
       async execute(_toolCallId, params, signal) {
-        return mutateGraph(signal, graph => {
-          const node = requireNode(graph, params.nodeId);
-          const edges = graph.edges.filter(edge => edge.source === node.id || edge.target === node.id);
-          graph.nodes = graph.nodes.filter(item => item.id !== node.id);
-          graph.edges = graph.edges.filter(edge => edge.source !== node.id && edge.target !== node.id);
-          delete graph.selectedVersions[node.id];
-          if (graph.sequenceStart === node.id) graph.sequenceStart = graph.nodes.find(item => item.kind === 'scene')?.id ?? null;
-          return { removedNode: node, removedEdgeIds: edges.map(edge => edge.id), nodeCount: graph.nodes.length };
-        }).then(result => mutationSuccess(`已删除节点「${result.removedNode.title}」及其 ${result.removedEdgeIds.length} 条连线`, result));
+        if (writeMode !== 'edit') throw new Error('本轮是只读模式，不能申请删除节点');
+        const requestId = `del_${createHash('sha256').update(`${policyToken}:${_toolCallId}`).digest('hex').slice(0, 48)}`;
+        const result = await request(`${base}/api/assistant/tool/delete-requests`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-shotweave-assistant-policy': policyToken },
+          body: JSON.stringify({ requestId, projectId, nodeId: params.nodeId }),
+          signal,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+          details: { changed: false, approval: result.approval },
+        };
       },
     },
     {
@@ -290,6 +298,9 @@ export function createCanvasTools({ apiBaseUrl, projectId }) {
         throw new Error(String(error?.message || error).slice(0, 2000));
       }
     };
+  }
+  if (writeMode === 'read_only') {
+    return tools.filter(tool => tool.name === 'canvas_read' || tool.name === 'canvas_options');
   }
   return tools;
 }
