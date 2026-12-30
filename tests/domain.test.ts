@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendImageReferences, copyNodes, edgeError, estimateSceneCost, finalPrompt, imageReferences, moveSequenceClip, removeNodes, resolutionPixelSpec, sceneDuration, sceneModel, sequences, stable } from '../src/domain.ts';
+import { appendImageReferences, appendVideoReferences, copyNodes, edgeError, estimateSceneCost, finalPrompt, imageReferences, moveSequenceClip, removeNodes, resolutionPixelSpec, sceneDuration, sceneModel, sequences, stable, videoReferences } from '../src/domain.ts';
 import type { Graph, CanvasEdge } from '../src/domain.ts';
 
 function graph(): Graph {
@@ -127,4 +127,43 @@ test('resolutionPixelSpec and estimateSceneCost compute exact specs and prices',
   };
   assert.equal(estimateSceneCost(jobSpec, '768p', 15)?.formattedTotal, '¥0.60');
   assert.equal(estimateSceneCost(jobSpec, '672p', 30)?.formattedUnit, '¥0.6/次');
+});
+
+test('video references validate ports, align Video N prompt order, and price V2V tiers', () => {
+  const g = graph();
+  g.nodes.push(
+    { id: 'v1', kind: 'video', title: '白模推镜头', prompt: '严格沿用运镜', x: 0, y: -240, videoId: 'b'.repeat(64), videoRole: 'reference_video', videoDuration: 5, keepAudio: false },
+    { id: 'v2', kind: 'video', title: '白模空镜', prompt: '', x: 300, y: -240, videoId: 'c'.repeat(64), videoRole: 'reference_video', videoDuration: 4, keepAudio: true },
+    { id: 'v3', kind: 'video', title: '白模特写', prompt: '', x: 450, y: -240, videoId: 'd'.repeat(64), videoRole: 'reference_video', videoDuration: 3, keepAudio: false },
+    { id: 'vpending', kind: 'video', title: '待上传', prompt: '', x: 600, y: -240, videoId: null },
+  );
+  assert.match(edgeError(g, { id: 'bad', source: 't', target: 'a', kind: 'video', order: 0 })!, /视频引用只能从参考视频连接到镜头/);
+  assert.equal(edgeError(g, { id: 'ok', source: 'v1', target: 'a', kind: 'video', order: 0 }), null);
+  const next = appendVideoReferences(g, 'a', ['v1', 'v2', 'vpending', 'v1'], 3);
+  assert.deepEqual(videoReferences(next, 'a').map(n => n.id), ['v1', 'v2']);
+  assert.equal(finalPrompt(next, 'a'), 'global\n\n[Video 1 / 参考视频 1 · 参考视频：白模推镜头]\n严格沿用运镜\n\n[Video 2 / 参考视频 2 · 参考视频：白模空镜]\n\nshot A');
+  assert.throws(() => appendVideoReferences(next, 'a', ['v3'], 2), /最多引用/);
+
+  const seedance = {
+    model: 'seedance-2.6-official-a',
+    resolution: '720p',
+    label: 'seedance-2.6-official-a · 720p',
+    pricing: { currency: '¥', unit: 'second' as const, tiers: { '720p': { standard: 0.55, refVideo: 0.65 }, '1080p': { standard: 1.6, refVideo: 3.0 } }, refVideoFormula: 'per_output_second' as const },
+  };
+  const sdStd = estimateSceneCost(seedance, '720p', 10);
+  assert.equal(sdStd?.formattedTotal, '¥5.50');
+  assert.equal(sdStd?.usingRefVideoRate, false);
+  const sdV2v = estimateSceneCost(seedance, '720p', 10, [5]);
+  assert.equal(sdV2v?.formattedTotal, '¥6.50');
+  assert.equal(sdV2v?.usingRefVideoRate, true);
+
+  const happywan = {
+    model: 'happywan-official-a',
+    resolution: '720p',
+    label: 'happywan-official-a · 720p',
+    pricing: { currency: '¥', unit: 'second' as const, tiers: { '720p': { standard: 0.3, refVideo: 0.3 } }, refVideoFormula: 'output_plus_input_seconds' as const },
+  };
+  const hwV2v = estimateSceneCost(happywan, '720p', 6, [5]);
+  assert.equal(hwV2v?.formattedTotal, '¥3.30');
+  assert.equal(hwV2v?.usingRefVideoRate, true);
 });

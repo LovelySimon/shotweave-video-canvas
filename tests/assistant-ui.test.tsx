@@ -140,10 +140,22 @@ test('AI assistant saves first, streams tool progress and reply, and asks the ca
     controller.enqueue(encoder.encode('data: {"type":"tool_end","name":"canvas_add_node","label":"新增节点","ok":true,"changed":true,"revision":2}\n\n'));
     controller.enqueue(encoder.encode('data: {"type":"delta","text":"已"}\n\n'));
     controller.enqueue(encoder.encode('data: {"type":"delta","text":"新增镜头"}\n\n'));
-    controller.enqueue(encoder.encode('data: {"type":"done","text":"已新增镜头"}\n\n'));
+    controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+      type: 'done', text: '已新增镜头', usage: {
+        promptTokens: 1200, uncachedInputTokens: 900, cachedInputTokens: 300, cacheWriteTokens: 0,
+        outputTokens: 300, totalTokens: 1500,
+        piFixedEstimate: 300, canvasEstimate: 500, conversationEstimate: 400,
+        modelRequests: 2, modelResponses: 2, toolCalls: 1,
+      },
+    })}\n\n`));
     controller.close();
   });
   await waitFor(() => { assert.match(view.container.textContent || '', /已新增镜头/); assert.ok(order.filter(item => item === 'sync').length >= 1); });
+  assert.match(view.container.textContent || '', /Token 1\.5k/);
+  assert.match(view.container.textContent || '', /Pi 固定约 300/);
+  assert.match(view.container.textContent || '', /画布约 500/);
+  assert.match(view.container.textContent || '', /对话约 400/);
+  assert.match(view.container.textContent || '', /缓存命中 300/);
   assert.ok(order.indexOf('save') < order.indexOf('fetch'));
   assert.equal(closeCalls, 0);
   assert.equal((view.getByLabelText('告诉 AI 助手要如何修改画布') as HTMLTextAreaElement).value, '');

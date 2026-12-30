@@ -16,6 +16,12 @@ from .store import Conflict, Store
 ROOT = Path(__file__).resolve().parent.parent
 RUNNER = Path(__file__).resolve().parent / "agent" / "pi-run.mjs"
 PI_PACKAGE = ROOT / "node_modules" / "@earendil-works" / "pi-coding-agent" / "package.json"
+WAIT_STATUS_INTERVAL = 10.0
+HISTORY_RECENT_MESSAGES = 6
+HISTORY_USER_CHARS = 1200
+HISTORY_ASSISTANT_CHARS = 3000
+HISTORY_SUMMARY_ITEM_CHARS = 320
+HISTORY_SUMMARY_MAX_CHARS = 2400
 
 
 def _node(settings: Settings) -> str | None:
@@ -92,11 +98,114 @@ def add_message(store: Store, thread_id: str, project_id: str, role: str, conten
 
 def messages(store: Store, project_id: str, thread_id: str) -> list[dict]:
     rows = store.read(
-        "SELECT id, role, content, created_at AS createdAt FROM assistant_messages "
-        "WHERE thread_id=? AND project_id=? ORDER BY created_at, id",
+        "SELECT m.id, m.role, m.content, m.created_at AS createdAt, u.usage AS usage_json "
+        "FROM assistant_messages m LEFT JOIN assistant_usage u ON u.message_id=m.id "
+        "WHERE m.thread_id=? AND m.project_id=? ORDER BY m.created_at, m.id",
         (thread_id, project_id),
     )
-    return rows
+    result = []
+    for row in rows:
+        raw_usage = row.pop("usage_json")
+        if raw_usage:
+            try:
+                usage = json.loads(raw_usage)
+            except (TypeError, ValueError):
+                usage = None
+            if isinstance(usage, dict):
+                row["usage"] = usage
+        result.append(row)
+    return result
+
+
+USAGE_FIELDS = (
+    "promptTokens", "uncachedInputTokens", "cachedInputTokens", "cacheWriteTokens",
+    "outputTokens", "totalTokens", "piFixedEstimate", "canvasEstimate", "conversationEstimate",
+    "modelRequests", "modelResponses", "toolCalls",
+)
+
+
+def normalize_usage(value) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    normalized = {}
+    for field in USAGE_FIELDS:
+        item = value.get(field)
+        if type(item) is not int or item < 0 or item > 1_000_000_000_000:
+            normalized[field] = 0
+        else:
+            normalized[field] = item
+    return normalized
+
+
+def attach_usage(store: Store, message_id: str, thread_id: str, project_id: str, usage: dict | None) -> dict | None:
+    normalized = normalize_usage(usage)
+    if normalized is None:
+        return None
+    with store.transaction() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO assistant_usage(message_id,thread_id,project_id,usage,created_at) VALUES(?,?,?,?,?)",
+            (message_id, thread_id, project_id, json.dumps(normalized, ensure_ascii=False), time.time()),
+        )
+    return normalized
+
+
+def _history_excerpt(text: str, limit: int) -> str:
+    value = re.sub(r"\s+", " ", str(text or "")).strip()
+    return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
+
+
+def _history_summary(items: list[str]) -> str:
+    """Keep early goals and the latest older turns within a fixed character budget."""
+    if not items:
+        return ""
+    marker_template = "（中间省略 {} 条较早消息）"
+    head_count = min(2, len(items))
+    head = items[:head_count]
+    tail: list[str] = []
+    reserve = len(marker_template.format(9999)) + 1
+    used = sum(len(item) for item in head) + max(0, len(head) - 1)
+    for item in reversed(items[head_count:]):
+        needed = len(item) + 1 + (reserve if not tail else 0)
+        if used + needed > HISTORY_SUMMARY_MAX_CHARS:
+            break
+        tail.insert(0, item)
+        used += len(item) + 1
+    omitted = len(items) - len(head) - len(tail)
+    lines = [*head]
+    if omitted:
+        lines.append(marker_template.format(omitted))
+    lines.extend(tail)
+    return "\n".join(lines)[:HISTORY_SUMMARY_MAX_CHARS]
+
+
+def history_context(
+    store: Store, project_id: str, thread_id: str, *, exclude_message_id: str | None = None,
+) -> dict:
+    rows = [row for row in messages(store, project_id, thread_id)
+            if row["id"] != exclude_message_id and row.get("role") in {"user", "assistant"}]
+    if not rows:
+        return {"summary": "", "messages": [], "omittedMessages": 0}
+    split = max(0, len(rows) - HISTORY_RECENT_MESSAGES)
+    older, recent = rows[:split], rows[split:]
+    speakers = {"user": "用户", "assistant": "助手"}
+    summary_items = [
+        f"{speakers[row['role']]}：{_history_excerpt(row.get('content', ''), HISTORY_SUMMARY_ITEM_CHARS)}"
+        for row in older
+    ]
+    return {
+        "summary": _history_summary(summary_items),
+        "messages": [
+            {
+                "role": row["role"],
+                "content": _history_excerpt(
+                    row.get("content", ""),
+                    HISTORY_USER_CHARS if row["role"] == "user" else HISTORY_ASSISTANT_CHARS,
+                ),
+            }
+            for row in recent
+        ],
+        "omittedMessages": len(older),
+    }
 
 
 def _public_approval(row: dict) -> dict:
@@ -251,13 +360,13 @@ async def _stop_process(proc) -> None:
 
 async def stream_assistant(
     *, settings: Settings, store: Store, project_id: str, thread_id: str, message: str, api_base_url: str,
-    write_mode: str = "read_only", policy_token: str = "",
+    write_mode: str = "read_only", policy_token: str = "", current_message_id: str | None = None,
 ):
     """Yield JSON-serialisable UI events for one user turn, persisting the completed reply."""
     key = settings.agent_api_key
     base = settings.directory / "assistant"
-    sessions, work, runtime = base / "sessions", base / "work", base / "runs"
-    for folder in (sessions, work, runtime):
+    work, runtime = base / "work", base / "runs"
+    for folder in (work, runtime):
         folder.mkdir(parents=True, exist_ok=True)
     node = _node(settings)
     pi_version = public_status(settings)
@@ -265,14 +374,16 @@ async def stream_assistant(
         yield {"type": "error", "message": pi_version["reason"] or "画布助手未配置"}
         return
 
-    thread = ensure_thread(store, project_id, thread_id)
-    session_file = thread["session_file"]
+    ensure_thread(store, project_id, thread_id)
     proc = None
     stderr_task = None
+    read_task = None
     completed = False
     error_saved = False
     buffered_error = None
+    latest_usage = None
     try:
+        yield {"type": "status", "text": "正在启动 Pi…"}
         proc = await asyncio.create_subprocess_exec(
             node, str(RUNNER), cwd=str(ROOT),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -281,7 +392,8 @@ async def stream_assistant(
         stderr_task = asyncio.create_task(_read_stderr(proc.stderr))
         request = {
             "projectId": project_id, "prompt": message, "apiBaseUrl": api_base_url.rstrip("/"),
-            "sessionFile": session_file, "sessionDir": str(sessions), "workDir": str(work), "runtimeDir": str(runtime),
+            "workDir": str(work), "runtimeDir": str(runtime),
+            "history": history_context(store, project_id, thread_id, exclude_message_id=current_message_id),
             "policy": {"mode": write_mode, "token": policy_token},
             "model": {
                 "provider": settings.agent_provider, "model": settings.agent_model,
@@ -292,73 +404,108 @@ async def stream_assistant(
         await proc.stdin.drain()
         proc.stdin.close()
 
-        done = False
+        yield {"type": "status", "text": "正在等待模型响应…"}
         saw_error = False
-        async with asyncio.timeout(settings.agent_timeout):
-            while True:
-                raw = await proc.stdout.readline()
-                if not raw:
-                    break
-                try:
-                    event = json.loads(raw.decode("utf-8", "replace"))
-                except ValueError:
+        started = time.monotonic()
+        deadline = started + settings.agent_timeout
+        next_notice = started + WAIT_STATUS_INTERVAL
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            if read_task is None:
+                read_task = asyncio.create_task(proc.stdout.readline())
+            finished, _ = await asyncio.wait({read_task}, timeout=min(WAIT_STATUS_INTERVAL, remaining))
+            if not finished:
+                now = time.monotonic()
+                if now >= next_notice:
+                    elapsed = int(now - started)
+                    yield {"type": "status", "text": f"模型仍在处理，已等待 {elapsed} 秒…"}
+                    next_notice = now + WAIT_STATUS_INTERVAL
+                continue
+            raw = read_task.result()
+            read_task = None
+            if not raw:
+                break
+            try:
+                event = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            kind = event.get("type") if isinstance(event, dict) else None
+            if kind == "delta":
+                text = event.get("text")
+                if isinstance(text, str) and text:
+                    yield {"type": "delta", "text": _sanitize(text, key, 12000)}
+            elif kind in {"tool_start", "tool_end"}:
+                allowed = {"name", "label", "ok", "changed", "revision"}
+                yield {"type": kind, **{key: value for key, value in event.items() if key in allowed}}
+            elif kind == "approval":
+                approval = event.get("approval")
+                if isinstance(approval, dict):
+                    allowed = {"id", "projectId", "threadId", "nodeId", "nodeTitle", "nodeKind",
+                               "expectedRevision", "edgeCount", "status", "createdAt", "decidedAt"}
+                    yield {"type": "approval", "approval": {key: value for key, value in approval.items() if key in allowed}}
+            elif kind == "status":
+                yield {"type": "status", "text": _sanitize(str(event.get("text", "")), key, 300)}
+            elif kind == "usage":
+                latest_usage = normalize_usage(event.get("usage"))
+            elif kind == "done":
+                text = _sanitize(str(event.get("text", "")).strip(), key, 40000)
+                if not text:
                     continue
-                kind = event.get("type") if isinstance(event, dict) else None
-                if kind == "delta":
-                    text = event.get("text")
-                    if isinstance(text, str) and text:
-                        yield {"type": "delta", "text": _sanitize(text, key, 12000)}
-                elif kind in {"tool_start", "tool_end"}:
-                    allowed = {"name", "label", "ok", "changed", "revision"}
-                    yield {"type": kind, **{key: value for key, value in event.items() if key in allowed}}
-                elif kind == "approval":
-                    approval = event.get("approval")
-                    if isinstance(approval, dict):
-                        allowed = {"id", "projectId", "threadId", "nodeId", "nodeTitle", "nodeKind",
-                                   "expectedRevision", "edgeCount", "status", "createdAt", "decidedAt"}
-                        yield {"type": "approval", "approval": {key: value for key, value in approval.items() if key in allowed}}
-                elif kind == "status":
-                    yield {"type": "status", "text": _sanitize(str(event.get("text", "")), key, 300)}
-                elif kind == "done":
-                    text = _sanitize(str(event.get("text", "")).strip(), key, 40000)
-                    if not text:
-                        continue
-                    add_message(store, thread_id, project_id, "assistant", text)
-                    emitted_session = event.get("sessionFile")
-                    if isinstance(emitted_session, str) and emitted_session:
-                        with store.transaction() as db:
-                            db.execute("UPDATE assistant_threads SET session_file=?, updated_at=? WHERE id=?",
-                                       (emitted_session, time.time(), thread_id))
-                    completed = True
-                    yield {"type": "done", "text": text}
-                elif kind == "error":
-                    error = _sanitize(str(event.get("message", "模型请求失败")), key)
-                    saw_error = True
-                    add_message(store, thread_id, project_id, "assistant", "助手执行失败：" + error)
-                    error_saved = True
-                    yield {"type": "error", "message": error}
-                elif kind == "stopped":
-                    return
-        await asyncio.wait_for(proc.wait(), timeout=5)
+                latest_usage = normalize_usage(event.get("usage")) or latest_usage
+                message_id = add_message(store, thread_id, project_id, "assistant", text)
+                stored_usage = attach_usage(store, message_id, thread_id, project_id, latest_usage)
+                completed = True
+                yield {"type": "done", "text": text, "usage": stored_usage}
+            elif kind == "error":
+                error = _sanitize(str(event.get("message", "模型请求失败")), key)
+                latest_usage = normalize_usage(event.get("usage")) or latest_usage
+                saw_error = True
+                message_id = add_message(store, thread_id, project_id, "assistant", "助手执行失败：" + error)
+                stored_usage = attach_usage(store, message_id, thread_id, project_id, latest_usage)
+                error_saved = True
+                yield {"type": "error", "message": error, "usage": stored_usage}
+            elif kind == "stopped":
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        await asyncio.wait_for(proc.wait(), timeout=min(5, remaining))
         if not completed and not saw_error:
             detail = _sanitize(await stderr_task if stderr_task else "", key)
             message_out = "助手进程结束但没有返回结果。" + (detail.strip()[-500:] if detail.strip() else "")
             if not error_saved:
-                add_message(store, thread_id, project_id, "assistant", "助手执行失败：" + message_out)
-            yield {"type": "error", "message": message_out}
+                message_id = add_message(store, thread_id, project_id, "assistant", "助手执行失败：" + message_out)
+                stored_usage = attach_usage(store, message_id, thread_id, project_id, latest_usage)
+                yield {"type": "error", "message": message_out, "usage": stored_usage}
+            else:
+                yield {"type": "error", "message": message_out, "usage": latest_usage}
     except asyncio.TimeoutError:
-        message_out = f"助手处理超时（{settings.agent_timeout:g} 秒）。已停止，本次不会自动重试。"
+        message_out = f"助手处理超时（{settings.agent_timeout:g} 秒）：模型服务未在时限内完成响应，已停止本次请求，不会自动重试。"
         if not error_saved:
-            add_message(store, thread_id, project_id, "assistant", "助手执行失败：" + message_out)
-        yield {"type": "error", "message": message_out}
+            message_id = add_message(store, thread_id, project_id, "assistant", "助手执行失败：" + message_out)
+            stored_usage = attach_usage(store, message_id, thread_id, project_id, latest_usage)
+            yield {"type": "error", "message": message_out, "usage": stored_usage}
+        else:
+            yield {"type": "error", "message": message_out, "usage": latest_usage}
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # The SSE stream is already open; surface the failure to the UI.
         message_out = _sanitize(f"{type(exc).__name__}: {exc}", key)
         if not error_saved:
-            add_message(store, thread_id, project_id, "assistant", "助手执行失败：" + message_out)
-        yield {"type": "error", "message": message_out}
+            message_id = add_message(store, thread_id, project_id, "assistant", "助手执行失败：" + message_out)
+            stored_usage = attach_usage(store, message_id, thread_id, project_id, latest_usage)
+            yield {"type": "error", "message": message_out, "usage": stored_usage}
+        else:
+            yield {"type": "error", "message": message_out, "usage": latest_usage}
     finally:
+        if read_task and not read_task.done():
+            read_task.cancel()
+            try:
+                await read_task
+            except (asyncio.CancelledError, Exception):
+                pass
         await _stop_process(proc)
         if stderr_task:
             stderr_task.cancel()

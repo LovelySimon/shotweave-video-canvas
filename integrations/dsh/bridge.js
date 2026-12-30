@@ -7,6 +7,7 @@ const id = '[a-zA-Z0-9_-]{1,100}';
 const readPath = new RegExp(`^/api/(?:config|models|projects(?:/${id})?|runs|images/[a-f0-9]{64}|exports(?:/${id}/video)?|assets/${id}(?:/poster)?|assistant/(?:status|messages))$`);
 const postPath = new RegExp(`^/api/(?:projects|images|runs(?:/${id}/(?:retry|recover|last-frame))?|exports|assistant/chat)$`);
 const putPath = new RegExp(`^/api/projects/${id}$`);
+const deletePath = new RegExp(`^/api/projects/${id}$`);
 const responseHeaders = ['content-type', 'content-length', 'content-range', 'content-disposition', 'accept-ranges', 'last-modified', 'etag'];
 const assetTypes = new Set(['image/png', 'video/mp4']);
 
@@ -51,7 +52,7 @@ export function createBridge(port, options = {}) {
     const path = incomingPath.startsWith(ROUTE_PREFIX + '/') ? incomingPath.slice('/shotweave'.length) : '';
     const method = request.method;
     const reading = method === 'GET' || method === 'HEAD';
-    const allowed = reading ? readPath : method === 'POST' ? postPath : method === 'PUT' ? putPath : null;
+    const allowed = reading ? readPath : method === 'POST' ? postPath : method === 'PUT' ? putPath : method === 'DELETE' ? deletePath : null;
     if (!allowed) return json(response, 405, '镜织不支持此 HTTP 方法。');
     if (!allowed.test(path)) return json(response, 404, '镜织接口不存在。');
     const unavailable = options.unavailableDetail?.();

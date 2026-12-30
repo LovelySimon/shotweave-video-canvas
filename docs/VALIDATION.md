@@ -1,5 +1,46 @@
 # 验证记录
 
+## 2026-12-30：原生 V2V 参考视频工作流（Blender 白模 → 视频模型重绘）
+
+- 变更：
+  - 后端新增 [backend/videos.py](backend/videos.py)（MP4/MOV 校验、50 MB / 1–60s 限制、`ffmpeg` 探测宽高/时长/音轨与首帧 PNG 封面）、`reference_videos` SQLite 表、`POST /api/videos`（二进制流 + `X-Request-Id` 幂等重放）、`GET /api/videos/{id}`（支持 Range 206）、`GET /api/videos/{id}/poster` 与 `POST /api/runs/{run_id}/as-reference-video`；删除项目同步清理无引用参考视频与封面。
+  - [backend/provider.py](backend/provider.py) 解析 `/v1/videos/models` 的 `reference_video` / `motion_video` 能力上限；通用视频协议 `_submit_common` 走 `/v1/video-uploads` 分块上传并在 `media[]` 中提交 `role: "reference_video"`（带 `duration`）；MiniMax-H3 `_submit_legacy_h3` 走 `/v2/video_uploads` 上传并在 `content[]` 中提交 `video_url`、`has_audio` 及顶层 `use_original_audio`。
+  - 前端新增琥珀色「参考视频卡」（内联 MP4/MOV 预览、用途选择、保留原声开关、白模说明）、镜头顶部 `video` 端口与参考视频条、「添加参考」弹窗双选图片与视频、右侧检查器 V2V 上下文与「作为参考视频（V2V）→ 衔接下一镜头」、生成确认弹窗 V2V 预览及按 `refVideo` 档位计价（Seedance 按输出秒数、HappyWan 按输出+输入秒数）；同步更新 AI 画布助手 [backend/agent/canvas-tools.mjs](backend/agent/canvas-tools.mjs)。
+- 自动测试：
+  - 后端 `pytest backend/tests -q`：**40 项全部通过**（新增 `backend/tests/test_v2v.py` 4 项：二进制上传/幂等/冲突/415/422/Range 与封面、通用协议分块上传与不支持模型拦截、MiniMax-H3 `video_url` 与 `use_original_audio: false`、归档成片一键设为参考视频及删项目清理）。
+  - 前端与桥接 `npm test`：**41 项全部通过**（新增 `video` 端口校验、`Video N` 提示词顺序、`appendVideoReferences` 上限及 Seedance/HappyWan V2V 估价测试）。
+  - 生产构建 `npm run build`（`tsc -b && vite build`）：通过。
+- 独立后端实机冒烟（临时目录 `demo` 模式，端口 `127.0.0.1:8019`，未启用 DSH 插件，未消耗真实额度）：
+  - 验证生产构建页面 `/` HTTP 200、`POST /api/videos` 上传 `960×540 / 5.0s` MP4、视频 Range `206` 与 PNG 封面 `200`、创建 `video → scene` 画布并跑通后台演示任务归档、调用 `/api/runs/{id}/as-reference-video` 转参考视频；结束后已停止临时进程并清理临时目录。
+
+## 2026-12-27：参考图分块上传 ConnectTimeout
+
+- 失败记录：模型 `seedance-2.6-flash-official-a`、720p、5 秒、16:9，包含 1 张人物参考图（约 2.1 MB）。任务在创建后约 15.29 秒失败，错误为“参考图分块上传未能完成（ConnectTimeout），未创建视频生成任务”，没有 `taskId`，因此没有进入生成任务，也没有证据表明产生该次视频生成费用。
+- 原因：项目配置为 `VIDEO_TRUST_ENV=false`，绕过了环境变量中的本机系统代理。直连 `api.huanling.icu` 当前在 TLS 握手阶段超时；相同只读请求经系统代理 0.39 秒返回上游 HTTP 认证响应。
+- 修复：将项目 `.env` 恢复为 `VIDEO_TRUST_ENV=true`，并修正 README 与 `.env.example` 的示例说明。重启本地服务后，后端 `GET /api/models?refresh=true` 返回 `source=live`、13 个模型且无错误，确认代理配置已由真实后端加载生效；助手仍为已配置的 DeepSeek 官方端点。未自动重试或新建视频任务。
+
+## 2026-12-27：助手 Token 统计、有界上下文与紧凑画布工具
+
+- 变更：Pi 在 `onPayload` 记录每次请求的系统提示、工具定义、画布工具上下文和对话文本估算，在 `message_end` 读取模型实际 usage；后端按实际输入 token 比例分配三类估算，并把结果与助手回复一起保存到 `assistant_usage`。回复下方显示输入、输出、缓存命中、模型请求次数和三段拆分，并明确标注估算。
+- 上下文：每轮由后端重建最近 6 条消息（约 3 轮）和较早消息的本地摘要；摘要最多 2400 字符，单条最近消息也会限制长度。Pi 改为单轮内存会话，不再把完整历史会话文件持续带入下一轮；旧会话文件仍由项目删除流程清理。
+- 工具：`canvas_read` 默认返回节点索引、提示词预览和紧凑连线；完整提示词、坐标和连线 ID 仅在 `detail=full` 时返回，并可用 `nodeIds` 限定节点。新增、修改、连接、断开和项目设定回执不再重复回传整段提示词或项目 brief。
+- 自动测试：后端 `pytest backend/tests -q` 共 **36 项通过**，覆盖历史窗口/摘要长度、usage 白名单持久化、超时进程终止及删除项目时清理 usage。前端、组件、桥接与真实 Pi 模拟模型定向套件共 **34 项通过**；新增 usage 分配、紧凑画布工具返回及界面拆分显示用例。真实 Pi 链路验证第二轮能读到受限历史，5 次模拟模型调用的 usage 正确累计为输入 100、输出 50、模型请求 5、工具调用 4。`npm run build` 与 `npm run build:dsh` 均通过。
+- 真实模型：使用 DeepSeek 官方配置建立临时只读项目。无工具请求返回 `promptTokens=926`、`outputTokens=1`，估算 Pi 固定 892、画布 0、对话 34；随后一次要求读取画布的请求实际执行 `canvas_read` 后完成，2 次模型请求累计 `promptTokens=2241`（缓存命中 896）、`outputTokens=54`，估算 Pi 固定 1702、画布 433、对话 106。两次均未修改画布，临时项目已删除，未调用视频生成或导出接口。最终已把 `127.0.0.1:8000` 重启到已完成代码（监听 PID `3604`）。
+
+## 2026-12-27：AI 助手等待反馈与 DeepSeek 官方配置
+
+- 变更：助手启动 Pi 后显示“正在等待模型响应”，模型无首条事件的等待期间每 10 秒更新已等待秒数；`CANVAS_AGENT_TIMEOUT_SECONDS` 使用绝对截止时间，超时会停止当轮 Pi 子进程并返回“不会自动重试”的中文提示。修复前的真实记录显示，一条请求 120 秒内未收到 Pi 首条事件，随后写入超时错误。
+- 配置：将本机 `.env` 从 `127.0.0.1:3425` 的 Magpie 网关切换到 Pi 内置 DeepSeek 官方 provider。核对 `@earendil-works/pi-coding-agent` 1.12.0 的模型目录后使用其支持的 `deepseek-flash`，`CANVAS_AGENT_BASE_URL` 保持为空，由 Pi 使用官方 `https://api.deepseek.com`。原本地网关占位 Key 已清空。
+- 自动测试：后端 `pytest backend/tests -q` 共 **34 项通过**。新增用例使用不输出的假 Pi 进程验证：请求携带 `provider=deepseek`、`model=deepseek-flash`、空 `baseUrl`；流中先出现等待状态和心跳；到达截止时间后进程被终止并返回超时错误；事件不包含测试 Key。
+- 运行状态：已重启 `127.0.0.1:8000`（新监听 PID `11824`）。公开接口返回 `provider=deepseek`、`model=deepseek-flash`、`endpoint=builtin`、`thinkingLevel=off`、`piVersion=1.12.0`。由于没有 DeepSeek 官方 API Key，`configured=false` 并明确提示填写 `CANVAS_AGENT_API_KEY`；未伪造或复用视频接口 Key，也未发起模型或付费视频请求。
+
+## 2026-12-27：项目删除、影响确认与活动任务保护
+
+- 变更：新增 `DELETE /api/projects/{project_id}`（`{requestId, revision}` 幂等删除）与项目摘要计数；删除项目画布、生成任务与文件、整片导出与文件、助手线程/消息/审批与 Pi 会话文件，以及不再被其他项目画布或剩余任务快照引用的参考图。活动生成任务（包含 `submitting` / `querying` / `downloading` 瞬时阶段）、活动导出任务或运行中的助手对话会阻止删除并返回 `409`。前端新增项目列表删除按钮、影响摘要与二次确认弹窗、活动任务禁用提示、本地草稿/outbox 清理与断线同请求恢复；DSH 桥接同步放行项目级 `DELETE`。
+- 自动测试：`pytest backend/tests -q` 共 **33 项通过**，其中新增 4 项覆盖独占/共享/仅快照参考图清理、数据库与文件清理、同 `requestId` 重放与换参数冲突、过期 `revision`、404、全部活动生成/导出状态阻塞、`uncertain` 允许删除、运行中助手对话阻塞及结束后删除。前端与桥接定向套件共 **32 项通过**（`api`、`assistant-ui`、`domain`、`dsh-assistant`、`dsh-bridge`、`ime` 与新增 `delete-project-ui`），新增覆盖 `discardProject` 仅清理目标项目草稿/outbox、删除弹窗影响说明、取消/Escape/确认、活动任务禁用、冲突错误和删除中锁定，以及桥接 `DELETE` 的路由、owner、JSON 与请求体透传。`npm run build` 与 `npm run build:dsh` 均通过（仅既有 Vite 体积提示）。
+- 运行实例：在临时数据目录以 `demo` 模式启动 `127.0.0.1:8017`，用无头 Chrome 1440×900 打开构建产物并实测：首页 3 个项目的删除按钮为 32×32 且与项目主按钮无重叠；点击删除打开影响确认弹窗；点击「保留项目」后返回项目列表，目标仍在服务端且本地草稿保留；再次确认删除后弹窗关闭、出现「已删除项目…」提示、首页仅剩 2 个项目、目标项目草稿已移除而另一项目草稿保留、服务端项目详情返回 404，浏览器日志无异常。临时服务、浏览器进程与临时目录已清理，未对真实项目执行删除，也未提交任何视频生成或导出任务。随后将 `127.0.0.1:8000` 本机服务重启到新代码（监听进程 PID `28972`）：原有 6 个项目全部保留，摘要已返回 `revision` 与各类计数，当前活动生成/导出任务为 0，`mode=live`、`configured=true`、AI 助手保持已配置。
+- 说明：数据库删除先于磁盘清理提交，单个文件删除失败不会恢复项目或影响其他项目引用，极端情况下可能留下无法通过 API 访问的孤立文件。原有 Windows DSH 子进程监督测试仍不纳入稳定定向命令（临时目录 `EBUSY` 限制同前）。
+
 ## 2026-12-27：AI 助手只读门禁、删除审批与 CSP
 
 - 变更：每轮权限由浏览器显式选择、后端签发短时随机能力并绑定项目/线程；只读轮不向 Pi 注册写工具，画布写接口校验能力。删除工具改为待确认申请，用户通过独立决策接口确认后才执行；申请绑定 revision，冲突会失效，决策请求按稳定 `requestId` 幂等。

@@ -7,6 +7,14 @@
 - [x] 日常改动以独立浏览器入口验证，不启用或用 DSH 插件来做验收。
 - [x] DSH 插件是可选的默认停用集成；当前本机 profile 保留插件安装但 bundle 不在启用列表，端口 `8000` 无监听。
 
+## 原生 V2V 参考视频工作流（Blender 白模 → 视频模型重绘，2026-12-30）
+
+- [x] 后端新增 `backend/videos.py`、`reference_videos` SQLite 表、`POST /api/videos`（MP4/MOV 原始二进制流上传 + `X-Request-Id` 幂等 + ffmpeg 探测分辨率/时长/音轨 + 自动提取首帧封面）、`GET /api/videos/{id}` / `/poster`、`POST /api/runs/{run_id}/as-reference-video`，并在项目删除时清理孤立参考视频与封面文件。
+- [x] `backend/models.py` 与 `src/domain.ts` 扩展 `video` 节点与 `video` 引用连线，最终提示词自动按顺序拼装 `[Video N / 参考视频 N]`；`estimateSceneCost` 按参考视频档位与计费公式（Seedance 输出秒数 / HappyWan 输出+输入秒数）实时估算 V2V 价格。
+- [x] `backend/provider.py` 解析 `/v1/videos/models` 的 `reference_video` / `motion_video` 能力上限，通用协议 `_submit_common` 走 `/v1/video-uploads` 分块上传并提交 `media[].role="reference_video"`（附 `duration`）；MiniMax-H3 `_submit_legacy_h3` 走 `/v2/video_uploads` 上传并提交 `video_url` + `has_audio` + `use_original_audio`。
+- [x] 前端新增琥珀色「参考视频卡」（内联 MP4/MOV 预览、用途选择、保留原声开关、白模说明）、镜头顶部视频端口与参考条、升级「添加参考」弹窗支持图片+视频双选、右侧检查器 V2V 上下文与「作为参考视频→衔接下一镜头」快捷按钮，以及生成确认弹窗 V2V 预览与估价；同步更新 AI 画布助手 `canvas-tools.mjs`。
+- [ ] 在真实密钥与付费渠道下完成一条 Blender 白模 MP4 → V2V 成片端到端实测。
+
 ## 可选 DSH 插件（2026-12-26）
 
 - [x] 核对 DSH 0.3.0-rc.4 的侧栏、主面板与带身份验证的 HTTP 路由，选用原生 React 插槽，不嵌入网页 iframe。
@@ -25,11 +33,11 @@
 
 ## AI 画布助手（Pi coding agent，2026-12-26）
 
-- [x] 在 FastAPI 中新增 `/api/assistant/status`、`/api/assistant/messages` 与 SSE `/api/assistant/chat`；消息摘要持久化到 SQLite，Pi 会话文件保存在 `data/assistant/`。
+- [x] 在 FastAPI 中新增 `/api/assistant/status`、`/api/assistant/messages` 与 SSE `/api/assistant/chat`；消息和 token 统计持久化到 SQLite，Pi 每轮使用后端重建的有界内存会话。
 - [x] 使用 Pi coding agent（`@earendil-works/pi-coding-agent` 1.12.0）逐轮启动 Node 子进程；隔离资源加载，不加载用户扩展/技能/文件/Shell 工具，只暴露受控的 8 个 `canvas_*` 工具。
 - [x] 画布工具通过本机 HTTP API 读写当前项目，遵守现有校验与 revision 乐观锁；不会调用视频生成、上传、导出或删除成片接口。
 - [x] 独立画布与 DSH 面板共用右侧 AI 助手栏：保存后发送、SSE 流式回复、进度步骤、停止、对话持久化、画布实时同步，并在两个入口共用配置与后端。
-- [x] 通过 `.env` 的 `CANVAS_AGENT_*` 配置 DeepSeek/OpenAI-compatible 模型 API；DSH 后端管理器转发同一组环境变量。本机配置为 DSH 本地 Magpie 网关的 `deepseek/deepseek-v4.1-flash`，不把凭据写入前端或数据库。
+- [x] 通过 `.env` 的 `CANVAS_AGENT_*` 配置 DeepSeek/OpenAI-compatible 模型 API；DSH 后端管理器转发同一组环境变量。当前已切换为 Pi 内置 DeepSeek 官方 provider、`deepseek-flash` 和官方默认端点，不把凭据写入前端或数据库。
 - [x] 自动测试覆盖工具执行、会话续写、SSE 桥接、未配置提示及 UI；用真实本地网关和临时数据完成 API 与浏览器界面验收。
 - [ ] 自动生成、参考图上传、跨线程检索等更高权限动作不在本版范围；如后续加入，需要单独的用户确认与回滚设计。
 
@@ -38,6 +46,23 @@
 - [x] 将助手回复从纯文本改为安全的 Markdown 渲染，支持标题、强调、列表、引用、行内代码、代码块、链接、删除线与 GFM 表格；流式片段和历史消息共用同一渲染器。
 - [x] 模型输出的原始 HTML 作为纯文本保留，不插入 DOM、不执行；外链在新窗口打开并带 `noopener noreferrer`。
 - [x] DSH 插件更新为 0.3.1 并重载，独立版和插件版界面重新构建；真实模型返回的 Markdown 报告在无头浏览器中验证并留图。
+
+### 助手等待反馈与 DeepSeek 官方接入（2026-12-27）
+
+- [x] 模型长时间未返回首条事件时，助手持续显示“正在等待模型响应”和已等待秒数；使用绝对截止时间控制 120 秒超时，到期停止 Pi 子进程并明确提示不会自动重试。
+- [x] 将 `.env` 从本机 Magpie 网关切换到 DeepSeek 官方配置：`CANVAS_AGENT_PROVIDER=deepseek`、`CANVAS_AGENT_MODEL=deepseek-flash`、`CANVAS_AGENT_BASE_URL` 留空；Pi 1.12.0 内置该 provider 的官方地址 `https://api.deepseek.com`。
+- [ ] 当前没有 DeepSeek 官方 API Key，因此未调用官方模型。填入 `CANVAS_AGENT_API_KEY` 并重启后端后，再做一次最小连通验证。
+
+### 助手 Token 与上下文优化（2026-12-27）
+
+- [x] 从 Pi 的 `onPayload` 与 `message_end` 事件采集实际输入、缓存命中、输出和模型请求次数；每次回复保存统计并在界面显示，同时把输入估算拆成 Pi 固定提示/工具、画布上下文和对话文本。
+- [x] 每轮只重建最近 6 条消息，较早消息使用有界本地摘要；单条超长消息截断，Pi 会话改为单轮内存，不再持续发送完整原始会话。
+- [x] `canvas_read` 默认返回紧凑索引和预览，完整提示词与坐标通过 `nodeIds + detail=full` 按需读取；写入回执只返回节点身份、变化字段、revision 与必要连线标识。
+
+### 参考图上传网络恢复（2026-12-27）
+
+- [x] 定位最新失败发生在参考图分块上传会话连接阶段（15 秒 `ConnectTimeout`），尚未进入视频任务创建；原因是为当前需要代理的网络关闭了 `VIDEO_TRUST_ENV`。
+- [x] 将项目配置恢复为 `VIDEO_TRUST_ENV=true`，文档示例同步改为默认使用系统代理；重启后通过只读模型目录接口确认后端经代理成功访问上游。
 
 ## 参考图复用与成片导出（2026-12-19）
 
@@ -257,3 +282,11 @@ P0 已采用以下技术实现并安装依赖，拼接与团队部署仍属后�
 - [x] 删除工具改为只登记待确认申请；独立用户确认接口按节点、revision 和稳定 `requestId` 执行，版本冲突时申请失效且不删除。
 - [x] 前端显示本轮权限选择、删除影响摘要和确认/保留按钮；网络重试沿用同一决策 `requestId`。
 - [x] Markdown 不创建 `<img>`，只允许 `http` / `https` 链接；响应头增加禁止外链图片和对象的 CSP，并移除页面外链字体请求。
+
+## 项目删除与数据清理（2026-12-27）
+
+- [x] 新增 `DELETE /api/projects/{project_id}`，请求体 `{requestId, revision}`；同一 `requestId` 幂等重放，同 ID 不同参数或过期 `revision` 返回 `409`，项目不存在返回 `404`。
+- [x] 活动生成任务（含 `submitting` / `querying` / `downloading` 等 Worker 瞬时阶段）、活动导出任务，以及该项目的运行中 AI 助手对话均阻止删除并返回 `409`；待确认任务允许随项目删除记录。
+- [x] 事务内删除项目画布、`runs`、`exports`、助手线程/消息/审批记录，提交后清理成片、封面、整片导出、项目 Pi 会话文件与独占参考图；仍被其他项目画布或剩余任务快照引用的参考图保留。
+- [x] 前端首页与项目列表新增删除按钮和确认弹窗，展示删除范围与活动任务阻塞提示；成功后清理该项目本地草稿和 outbox，删除当前项目时回到首页；断线保留同一 `requestId`，可恢复同一次删除。
+- [x] DSH 桥接放行项目级 `DELETE`，继续校验本机所有者、JSON 请求体并透传原始请求体。

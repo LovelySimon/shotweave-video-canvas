@@ -13,8 +13,17 @@ type AssistantStatus = {
   thinkingLevel?: string;
   piVersion?: string | null;
 };
+type AssistantUsage = {
+  promptTokens: number; uncachedInputTokens: number; cachedInputTokens: number; cacheWriteTokens: number;
+  outputTokens: number; totalTokens: number;
+  piFixedEstimate: number; canvasEstimate: number; conversationEstimate: number;
+  modelRequests: number; modelResponses: number; toolCalls: number;
+};
 type Step = { name: string; label: string; state: 'running' | 'done' | 'error' };
-type AssistantMessage = { id: string; role: 'user' | 'assistant'; content: string; createdAt?: number; steps?: Step[] };
+type AssistantMessage = {
+  id: string; role: 'user' | 'assistant'; content: string; createdAt?: number; steps?: Step[];
+  usage?: AssistantUsage | null;
+};
 type DeleteApproval = {
   id: string; projectId: string; threadId: string; nodeId: string; nodeTitle: string; nodeKind: string;
   expectedRevision: number; edgeCount: number; status: 'pending' | 'approved' | 'rejected' | 'stale';
@@ -26,7 +35,7 @@ type StreamEvent =
   | { type: 'tool_end'; name: string; label?: string; ok?: boolean; changed?: boolean; revision?: number }
   | { type: 'status'; text?: string }
   | { type: 'approval'; approval: DeleteApproval }
-  | { type: 'done'; text: string }
+  | { type: 'done'; text: string; usage?: AssistantUsage | null }
   | { type: 'error'; message: string }
   | { type: 'stopped' };
 
@@ -38,6 +47,10 @@ type Props = {
 };
 
 const suggestions = ['帮我把故事拆成 3 个镜头', '检查提示词和镜头顺序', '优化当前项目的通用设定'];
+function formatTokens(value: number) {
+  if (value < 1000) return String(value);
+  return `${(value / 1000).toFixed(value < 10000 ? 1 : 0).replace(/\.0$/, '')}k`;
+}
 const newId = () => (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
   ? crypto.randomUUID()
   : `assistant-${Date.now()}-${Math.random().toString(36).slice(2, 14)}`;
@@ -171,7 +184,7 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
         terminalEvent = true;
         ensureAssistant();
         updateAssistant(assistantId, message => ({
-          ...message, content: event.text,
+          ...message, content: event.text, usage: event.usage,
           steps: (message.steps || []).map(step => step.state === 'running' ? { ...step, state: 'done' } : step),
         }));
         setPhase(''); setError(''); canvasTouched = true;
@@ -302,6 +315,12 @@ export function CanvasAssistant({ projectId, onBeforeSend, onCanvasChanged, onCl
             ? <AssistantMarkdown content={message.content || (streaming ? '正在思考…' : '')} />
             : message.content}
         </div>
+        {message.role === 'assistant' && message.usage && <div className="assistant-usage" role="note"
+          title="输入、缓存和输出来自模型返回的 usage；三类输入开销按每次请求的估算比例分配。">
+          <span>Token {formatTokens(message.usage.totalTokens)}</span>
+          <span>输入 {formatTokens(message.usage.promptTokens)}：Pi 固定约 {formatTokens(message.usage.piFixedEstimate)} · 画布约 {formatTokens(message.usage.canvasEstimate)} · 对话约 {formatTokens(message.usage.conversationEstimate)}</span>
+          <span>输出 {formatTokens(message.usage.outputTokens)} · {message.usage.modelRequests} 次模型请求{message.usage.cachedInputTokens ? ` · 缓存命中 ${formatTokens(message.usage.cachedInputTokens)}` : ''}</span>
+        </div>}
       </article>)}
       {phase && <div className="assistant-live" role="status"><LoaderCircle size={12} className="spin" /><span>{phase}</span></div>}
     </div>

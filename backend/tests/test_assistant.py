@@ -1,3 +1,5 @@
+import asyncio
+import json
 import uuid
 
 import pytest
@@ -47,6 +49,134 @@ def test_assistant_chat_requires_configuration_and_messages_are_scoped(tmp_path)
         with pytest.raises(Conflict):
             assistant.ensure_thread(app.state.store, other["id"], thread)
         assert client.get("/api/assistant/status").status_code == 200
+
+
+def test_assistant_history_keeps_recent_turns_and_a_bounded_summary(tmp_path):
+    settings = Settings(directory=tmp_path, mode="demo", api_key="", worker_enabled=False, agent_api_key="")
+    app = create_app(settings)
+    with TestClient(app) as client:
+        project = _project(client)
+        thread = str(uuid.uuid4())
+        message_ids = []
+        for index in range(25):
+            message_ids.append(assistant.add_message(
+                app.state.store, thread, project["id"],
+                "user" if index % 2 == 0 else "assistant",
+                f"记录{index:02d} " + ("这是一段较长的历史内容。" * 40),
+            ))
+
+        context = assistant.history_context(
+            app.state.store, project["id"], thread, exclude_message_id=message_ids[-1],
+        )
+
+    assert [item["content"].split()[0] for item in context["messages"]] == [
+        f"记录{index:02d}" for index in range(18, 24)
+    ]
+    assert all(len(item["content"]) <= assistant.HISTORY_ASSISTANT_CHARS for item in context["messages"])
+    assert context["summary"].startswith("用户：记录00")
+    assert "中间省略" in context["summary"]
+    assert len(context["summary"]) <= assistant.HISTORY_SUMMARY_MAX_CHARS
+
+
+def test_assistant_usage_is_persisted_with_the_reply(tmp_path):
+    settings = Settings(directory=tmp_path, mode="demo", api_key="", worker_enabled=False, agent_api_key="")
+    app = create_app(settings)
+    with TestClient(app) as client:
+        project = _project(client)
+        thread = str(uuid.uuid4())
+        message_id = assistant.add_message(app.state.store, thread, project["id"], "assistant", "完成")
+        usage = assistant.attach_usage(app.state.store, message_id, thread, project["id"], {
+            **{field: 0 for field in assistant.USAGE_FIELDS},
+            "promptTokens": 900, "outputTokens": 120, "totalTokens": 1020,
+            "piFixedEstimate": 180, "canvasEstimate": 300, "conversationEstimate": 420,
+            "modelRequests": 3, "modelResponses": 3, "toolCalls": 2,
+            "unexpected": 999,
+        })
+        saved = client.get("/api/assistant/messages", params={"projectId": project["id"], "threadId": thread}).json()
+
+    assert usage is not None and usage["totalTokens"] == 1020
+    assert saved[0]["usage"]["piFixedEstimate"] == 180
+    assert saved[0]["usage"]["canvasEstimate"] == 300
+    assert saved[0]["usage"]["conversationEstimate"] == 420
+    assert "unexpected" not in saved[0]["usage"]
+
+
+class _SilentStream:
+    async def readline(self):
+        await asyncio.Future()
+
+    async def read(self, _size=-1):
+        await asyncio.Future()
+
+
+class _InputBuffer:
+    def __init__(self):
+        self.data = bytearray()
+
+    def write(self, data):
+        self.data.extend(data)
+
+    async def drain(self):
+        return None
+
+    def close(self):
+        return None
+
+
+class _SilentProcess:
+    def __init__(self):
+        self.returncode = None
+        self.stdin = _InputBuffer()
+        self.stdout = _SilentStream()
+        self.stderr = _SilentStream()
+        self.terminated = False
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = -15
+
+    async def wait(self):
+        return self.returncode
+
+
+def test_assistant_stream_reports_waiting_and_stops_at_deadline(tmp_path, monkeypatch):
+    settings = Settings(
+        directory=tmp_path, mode="demo", api_key="", worker_enabled=False,
+        agent_api_key="unit-test-secret", agent_provider="deepseek", agent_model="deepseek-flash",
+        agent_api_base="", agent_timeout=0.04, agent_node="node",
+    )
+    app = create_app(settings)
+    fake_process = _SilentProcess()
+
+    async def launch(*_args, **_kwargs):
+        return fake_process
+
+    monkeypatch.setattr(assistant, "WAIT_STATUS_INTERVAL", 0.005)
+    monkeypatch.setattr(assistant.asyncio, "create_subprocess_exec", launch)
+
+    with TestClient(app) as client:
+        project = _project(client)
+        thread = str(uuid.uuid4())
+
+        async def collect():
+            return [
+                event async for event in assistant.stream_assistant(
+                    settings=settings, store=app.state.store, project_id=project["id"], thread_id=thread,
+                    message="检查镜头顺序", api_base_url="http://testserver",
+                )
+            ]
+
+        events = asyncio.run(collect())
+        request = json.loads(fake_process.stdin.data.decode("utf-8"))
+
+    assert request["model"]["provider"] == "deepseek"
+    assert request["model"]["model"] == "deepseek-flash"
+    assert request["model"]["baseUrl"] == ""
+    assert any(event["type"] == "status" and "正在等待模型响应" in event["text"] for event in events)
+    assert any(event["type"] == "status" and "模型仍在处理" in event["text"] for event in events)
+    assert events[-1]["type"] == "error" and "超时" in events[-1]["message"]
+    assert fake_process.terminated is True
+    assert "unit-test-secret" not in json.dumps(events, ensure_ascii=False)
 
 
 def _delete_graph():

@@ -13,14 +13,17 @@ export const TOOL_LABELS = {
 };
 
 export const TOOL_NAMES = Object.keys(TOOL_LABELS);
-const nodeKinds = ['scene', 'text', 'note', 'image'];
+const nodeKinds = ['scene', 'text', 'note', 'image', 'video'];
 const imageRoles = ['character', 'background', 'style', 'first_frame', 'last_frame'];
+const videoRoles = ['reference_video', 'motion_video'];
 const optionalText = Type.Optional(Type.String());
 const optionalNumber = Type.Optional(Type.Number());
 const nullableText = Type.Optional(Type.Union([Type.String(), Type.Null()]));
 const nullableNumber = Type.Optional(Type.Union([Type.Number(), Type.Null()]));
 const optionalKind = Type.Optional(Type.Union(nodeKinds.map(kind => Type.Literal(kind))));
 const optionalRole = Type.Optional(Type.Union([...imageRoles.map(role => Type.Literal(role)), Type.Null()]));
+const optionalVideoRole = Type.Optional(Type.Union([...videoRoles.map(role => Type.Literal(role)), Type.Null()]));
+const optionalBoolean = Type.Optional(Type.Union([Type.Boolean(), Type.Null()]));
 
 function nodeIsValidKind(kind) {
   return nodeKinds.includes(kind);
@@ -37,6 +40,41 @@ function autoPosition(graph, kind) {
   let y = (graph.nodes.length ? Math.min(...graph.nodes.map(node => node.y)) : anchor.y) - 280;
   while (graph.nodes.some(node => Math.abs(node.x - x) < 300 && Math.abs(node.y - y) < 220)) x += 340;
   return { x, y };
+}
+
+function compactText(value, limit = 180) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function compactNode(node) {
+  const value = { id: node.id, kind: node.kind, title: node.title };
+  if (node.prompt) {
+    value.promptPreview = compactText(node.prompt);
+    value.promptLength = node.prompt.length;
+  }
+  for (const field of ['duration', 'model', 'resolution', 'aspectRatio', 'imageRole', 'imageId', 'videoRole', 'videoId', 'videoDuration', 'keepAudio']) {
+    if (node[field] !== undefined && node[field] !== null) value[field] = node[field];
+  }
+  return value;
+}
+
+function compactEdge(edge, includeId = false) {
+  return {
+    ...(includeId ? { id: edge.id } : {}),
+    source: edge.source, target: edge.target, kind: edge.kind, order: edge.order,
+  };
+}
+
+function nodeIdentity(node) {
+  return { id: node.id, kind: node.kind, title: node.title };
+}
+
+function compactMutation(result, outcome) {
+  return {
+    projectId: result.projectId, revision: result.revision, updatedAt: result.updatedAt,
+    ...outcome,
+  };
 }
 
 export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
@@ -95,12 +133,42 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
 
   const tools = [
     {
-      name: 'canvas_read', label: '读取画布', description: '读取当前项目的完整画布、节点 ID、连线、revision 和所有输入文本。修改前先调用；其他项目不可见。',
-      promptSnippet: 'canvas_read：读取当前项目最新画布与 revision',
-      parameters: Type.Object({}),
-      async execute(_toolCallId, _params, signal) {
+      name: 'canvas_read', label: '读取画布', description: '读取当前项目的最新画布与 revision。默认返回紧凑节点索引、提示词预览和连线，不返回全部长提示词或坐标；需要完整提示词或坐标时设置 detail=full，并用 nodeIds 限定相关节点。修改前先调用；其他项目不可见。',
+      promptSnippet: 'canvas_read：先读紧凑画布索引；需要完整文本时按 nodeIds 只读相关节点',
+      parameters: Type.Object({
+        detail: Type.Optional(Type.Union([Type.Literal('index'), Type.Literal('full')])),
+        nodeIds: Type.Optional(Type.Array(Type.String())),
+        kinds: Type.Optional(Type.Array(Type.Union(nodeKinds.map(kind => Type.Literal(kind))))),
+        includeEdges: Type.Optional(Type.Boolean()),
+      }),
+      async execute(_toolCallId, params, signal) {
         const project = await readProject(signal);
-        return readSuccess({ projectId, revision: project.revision, updatedAt: project.updatedAt, graph: project.graph });
+        const graph = project.graph;
+        const requestedIds = Array.isArray(params.nodeIds) ? [...new Set(params.nodeIds)] : null;
+        if (requestedIds) {
+          const missing = requestedIds.find(id => !graph.nodes.some(node => node.id === id));
+          if (missing) throw new Error(`找不到节点 ${missing}；请先读取画布索引确认真实 ID`);
+        }
+        let selected = requestedIds
+          ? graph.nodes.filter(node => requestedIds.includes(node.id))
+          : graph.nodes;
+        if (Array.isArray(params.kinds) && params.kinds.length) {
+          selected = selected.filter(node => params.kinds.includes(node.kind));
+        }
+        const detail = params.detail === 'full' ? 'full' : 'index';
+        const nodes = selected.map(node => detail === 'full' ? node : compactNode(node));
+        const selectedIds = new Set(selected.map(node => node.id));
+        const edges = params.includeEdges === false ? [] : graph.edges.filter(edge => {
+          if (requestedIds) return selectedIds.has(edge.source) || selectedIds.has(edge.target);
+          if (Array.isArray(params.kinds) && params.kinds.length) return selectedIds.has(edge.source) && selectedIds.has(edge.target);
+          return true;
+        }).map(edge => compactEdge(edge, detail === 'full'));
+        return readSuccess({
+          projectId, revision: project.revision, updatedAt: project.updatedAt,
+          project: { title: graph.title, brief: graph.brief || '' }, sequenceStart: graph.sequenceStart || null,
+          detail, nodeCount: graph.nodes.length, returnedNodeCount: nodes.length,
+          edgeCount: graph.edges.length, returnedEdgeCount: edges.length, nodes, edges,
+        });
       },
     },
     {
@@ -116,6 +184,8 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
             resolutions: model.resolutions, durations: model.durations, aspectRatios: model.aspectRatios,
             imageInputMode: model.imageInputMode, supportsFirstFrame: model.supportsFirstFrame,
             supportsLastFrame: model.supportsLastFrame, maxReferenceImages: model.maxReferenceImages,
+            supportsReferenceVideo: model.supportsReferenceVideo, maxReferenceVideos: model.maxReferenceVideos,
+            supportsMotionVideo: model.supportsMotionVideo,
             pricing: model.pricing,
           })),
         });
@@ -132,22 +202,25 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
         x: optionalNumber, y: optionalNumber,
         duration: Type.Optional(Type.Union([Type.Integer(), Type.Null()])),
         model: nullableText, resolution: nullableText, aspectRatio: nullableText,
-        imageRole: optionalRole,
+        imageRole: optionalRole, videoRole: optionalVideoRole, keepAudio: optionalBoolean,
       }),
       async execute(_toolCallId, params, signal) {
-        if (!nodeIsValidKind(params.kind)) throw new Error('kind 必须是 scene、text、image 或 note');
+        if (!nodeIsValidKind(params.kind)) throw new Error('kind 必须是 scene、text、image、video 或 note');
         if (params.kind !== 'scene' && [params.duration, params.model, params.resolution, params.aspectRatio].some(value => value !== undefined && value !== null)) {
           throw new Error('只有 scene 镜头可以设置 duration、model、resolution 或 aspectRatio');
         }
         if (params.kind !== 'image' && params.imageRole !== undefined && params.imageRole !== null) {
           throw new Error('imageRole 只能用于 image 参考图节点');
         }
+        if (params.kind !== 'video' && (params.videoRole !== undefined && params.videoRole !== null || params.keepAudio !== undefined && params.keepAudio !== null)) {
+          throw new Error('videoRole 和 keepAudio 只能用于 video 参考视频节点');
+        }
         return mutateGraph(signal, graph => {
           if (graph.nodes.length >= 150) throw new Error('画布已达到 150 个节点的上限');
           const position = autoPosition(graph, params.kind);
           const kind = params.kind;
           const count = graph.nodes.filter(node => node.kind === kind).length + 1;
-          const defaultTitle = kind === 'scene' ? `镜头 ${String(count).padStart(2, '0')}` : kind === 'text' ? '共享设定' : kind === 'image' ? '新的参考图' : '创作备注';
+          const defaultTitle = kind === 'scene' ? `镜头 ${String(count).padStart(2, '0')}` : kind === 'text' ? '共享设定' : kind === 'image' ? '新的参考图' : kind === 'video' ? '白模参考视频' : '创作备注';
           const node = {
             id: randomUUID(), kind, title: (params.title || defaultTitle).slice(0, 120), prompt: (params.prompt || '').slice(0, 12000),
             x: params.x ?? position.x, y: params.y ?? position.y,
@@ -158,10 +231,17 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
             }
           }
           if (kind === 'image' && params.imageRole != null) node.imageRole = params.imageRole;
+          if (kind === 'video') {
+            node.videoRole = params.videoRole ?? 'reference_video';
+            node.keepAudio = params.keepAudio ?? false;
+          }
           graph.nodes.push(node);
           if (kind === 'scene' && !graph.sequenceStart) graph.sequenceStart = node.id;
           return { node, nodeCount: graph.nodes.length };
-        }).then(result => mutationSuccess(`已新增${result.node.kind === 'scene' ? '镜头' : '节点'}「${result.node.title}」`, result));
+        }).then(result => mutationSuccess(
+          `已新增${result.node.kind === 'scene' ? '镜头' : '节点'}「${result.node.title}」`,
+          compactMutation(result, { node: nodeIdentity(result.node), nodeCount: result.nodeCount }),
+        ));
       },
     },
     {
@@ -171,7 +251,8 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
       parameters: Type.Object({
         nodeId: Type.String(), title: optionalText, prompt: optionalText,
         x: optionalNumber, y: optionalNumber,
-        duration: nullableNumber, model: nullableText, resolution: nullableText, aspectRatio: nullableText, imageRole: optionalRole,
+        duration: nullableNumber, model: nullableText, resolution: nullableText, aspectRatio: nullableText,
+        imageRole: optionalRole, videoRole: optionalVideoRole, keepAudio: optionalBoolean,
       }),
       async execute(_toolCallId, params, signal) {
         return mutateGraph(signal, graph => {
@@ -179,15 +260,19 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
           const sceneOnly = ['duration', 'model', 'resolution', 'aspectRatio'];
           if (sceneOnly.some(field => params[field] !== undefined) && node.kind !== 'scene') throw new Error('只有 scene 镜头可以设置 duration、model、resolution 或 aspectRatio');
           if (params.imageRole !== undefined && node.kind !== 'image') throw new Error('imageRole 只能用于 image 参考图节点');
+          if ((params.videoRole !== undefined || params.keepAudio !== undefined) && node.kind !== 'video') throw new Error('videoRole 和 keepAudio 只能用于 video 参考视频节点');
           const changed = [];
-          for (const field of ['title', 'prompt', 'x', 'y', 'duration', 'model', 'resolution', 'aspectRatio', 'imageRole']) {
+          for (const field of ['title', 'prompt', 'x', 'y', 'duration', 'model', 'resolution', 'aspectRatio', 'imageRole', 'videoRole', 'keepAudio']) {
             if (params[field] === undefined) continue;
             node[field] = params[field];
             changed.push(field);
           }
           if (!changed.length) throw new Error('没有提供要修改的字段');
-          return { node, changedFields: changed };
-        }).then(result => mutationSuccess(`已修改节点「${result.node.title}」的 ${result.changedFields.join('、')}`, result));
+          return { node: nodeIdentity(node), changedFields: changed };
+        }).then(result => mutationSuccess(
+          `已修改节点「${result.node.title}」的 ${result.changedFields.join('、')}`,
+          compactMutation(result, { node: result.node, changedFields: result.changedFields }),
+        ));
       },
     },
     {
@@ -216,7 +301,7 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
       promptSnippet: 'canvas_connect：连接播放顺序、共享文本或参考图',
       parameters: Type.Object({
         sourceId: Type.String(), targetId: Type.String(),
-        kind: Type.Union([Type.Literal('sequence'), Type.Literal('text'), Type.Literal('image')]),
+        kind: Type.Union([Type.Literal('sequence'), Type.Literal('text'), Type.Literal('image'), Type.Literal('video')]),
         order: Type.Optional(Type.Integer()),
       }),
       async execute(_toolCallId, params, signal) {
@@ -230,6 +315,8 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
             if (graph.edges.some(edge => edge.kind === 'sequence' && edge.target === target.id)) throw new Error('目标镜头已有前序；请先用 canvas_disconnect 断开旧顺序线，避免汇合');
           } else if (params.kind === 'text') {
             if (source.kind !== 'text' || target.kind !== 'scene') throw new Error('文本引用必须从 text 共享文本指向 scene 镜头');
+          } else if (params.kind === 'video') {
+            if (source.kind !== 'video' || target.kind !== 'scene') throw new Error('视频引用必须从 video 参考视频指向 scene 镜头');
           } else {
             if (source.kind !== 'image' || target.kind !== 'scene') throw new Error('图片引用必须从 image 参考图指向 scene 镜头');
           }
@@ -248,8 +335,11 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
             while (incoming.has(root.id)) root = graph.nodes.find(item => item.id === incoming.get(root.id)) ?? root;
             graph.sequenceStart = root.id;
           }
-          return { edge, edgeCount: graph.edges.length, sourceTitle: source.title, targetTitle: target.title };
-        }).then(result => mutationSuccess(`已连接「${result.sourceTitle}」→「${result.targetTitle}」`, result));
+          return { edge: compactEdge(edge, true), edgeCount: graph.edges.length, sourceTitle: source.title, targetTitle: target.title };
+        }).then(result => mutationSuccess(
+          `已连接「${result.sourceTitle}」→「${result.targetTitle}」`,
+          compactMutation(result, { edge: result.edge, edgeCount: result.edgeCount }),
+        ));
       },
     },
     {
@@ -257,7 +347,7 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
       promptSnippet: 'canvas_disconnect：按 edgeId 或端点断开连线',
       parameters: Type.Object({
         edgeId: optionalText, sourceId: optionalText, targetId: optionalText,
-        kind: Type.Optional(Type.Union([Type.Literal('sequence'), Type.Literal('text'), Type.Literal('image')])),
+        kind: Type.Optional(Type.Union([Type.Literal('sequence'), Type.Literal('text'), Type.Literal('image'), Type.Literal('video')])),
       }),
       async execute(_toolCallId, params, signal) {
         if (!params.edgeId && !(params.sourceId && params.targetId && params.kind)) throw new Error('请提供 edgeId，或同时提供 sourceId、targetId、kind');
@@ -265,8 +355,11 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
           const edge = graph.edges.find(item => params.edgeId ? item.id === params.edgeId : item.source === params.sourceId && item.target === params.targetId && item.kind === params.kind);
           if (!edge) throw new Error('找不到匹配的连线；请先用 canvas_read 查看当前 edgeId');
           graph.edges = graph.edges.filter(item => item.id !== edge.id);
-          return { removedEdge: edge, edgeCount: graph.edges.length };
-        }).then(result => mutationSuccess('已断开一条连线', result));
+          return { removedEdge: compactEdge(edge, true), edgeCount: graph.edges.length };
+        }).then(result => mutationSuccess(
+          '已断开一条连线',
+          compactMutation(result, { removedEdge: result.removedEdge, edgeCount: result.edgeCount }),
+        ));
       },
     },
     {
@@ -281,8 +374,12 @@ export function createCanvasTools({ apiBaseUrl, projectId, policy }) {
         return mutateGraph(signal, graph => {
           if (params.title !== undefined) graph.title = params.title;
           if (params.brief !== undefined) graph.brief = params.brief;
-          return { title: graph.title, brief: graph.brief };
-        }).then(result => mutationSuccess('已更新项目设定', result));
+          const changedFields = ['title', 'brief'].filter(field => params[field] !== undefined);
+          return { title: graph.title, changedFields };
+        }).then(result => mutationSuccess(
+          '已更新项目设定',
+          compactMutation(result, { title: result.title, changedFields: result.changedFields }),
+        ));
       },
     },
   ];

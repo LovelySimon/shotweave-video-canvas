@@ -24,6 +24,7 @@
   - 所有写接口使用稳定 `requestId` 事务幂等去重；断线或服务重启不自动重发计费请求，支持待确认任务人工关联恢复。
   - 默认 `demo` 演示模式生成带 `LOCAL DEMO - NOT AI VIDEO` 标记的本地风景短片，零费用体验全流程。
   - 底部 NLE 时间轴支持拖拽排序、连续预览与本机 FFmpeg 整片拼接导出 MP4。
+- **项目管理与彻底删除**：首页和项目列表提供删除入口，删除前展示镜头、历史版本、导出与素材清理范围并二次确认。存在处理中的生成/导出任务或运行中的 AI 助手对话时会拒绝删除；共用参考图与其他项目素材保留，本地草稿和待确认请求同步清理。
 - **AI 画布助手（可选，模型 API 由你配置）**：画布右上角「AI 助手」由 Pi coding agent 驱动，读取当前项目并调用受控画布工具来增删、改写和连接节点。只改画布，不自动生成视频；使用模型 API 可能单独计费。配置项和边界见 [AI 画布助手](docs/CANVAS_ASSISTANT.md)。
 
 ![模型目录与清晰度价卡总览](docs/screenshots/ui-live-pricing-settings.png)
@@ -67,8 +68,8 @@ VIDEO_API_KEY=你的API密钥
 VIDEO_DOWNLOAD_HOSTS=api.huanling.icu
 VIDEO_POLL_SECONDS=15
 VIDEO_DATA_DIR=./data
-# 如本机存在系统代理干扰直连 TLS，可设为 false
-VIDEO_TRUST_ENV=false
+# 使用系统代理访问上游；若当前网络必须经代理，请保持 true
+VIDEO_TRUST_ENV=true
 ```
 
 ### 3. 启动服务
@@ -140,6 +141,7 @@ CANVAS_AGENT_API_KEY=你的模型API密钥
 ## 本地数据与安全说明
 
 - 项目画布、历史任务与快照存储在 `data/canvas.sqlite3`，视频成片位于 `data/assets/`，参考图与截取的尾帧位于 `data/images/`，整片导出位于 `data/exports/`。
+- 可在项目列表删除项目：会清理该项目的画布、历史任务、成片/封面、整片导出、关联 AI 助手记录和仅被该项目引用的参考图；仍被其他项目或历史任务快照引用的图片会保留。
 - 本项目设计为**本机单人创作工作台**，默认仅监听 `127.0.0.1` loopback 且无账号系统；请勿直接暴露到公网。
 - `.gitignore` 已默认排除 `.env`、`data/`、`.venv/`、`node_modules/`、`dist/` 与测试缓存目录。
 

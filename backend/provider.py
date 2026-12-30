@@ -39,6 +39,10 @@ def default_model_options(settings: Settings) -> list[dict]:
             "draft": False,
             "textToVideo": True,
             "maxReferenceImages": 9,
+            "supportsReferenceVideo": True,
+            "maxReferenceVideos": 3,
+            "supportsMotionVideo": False,
+            "taskTypes": [],
             "rules": [],
             "pricing": pricing_for_model("minimax-h3-2K"),
             "capabilitiesKnown": True,
@@ -57,6 +61,10 @@ def default_model_options(settings: Settings) -> list[dict]:
             "draft": False,
             "textToVideo": True,
             "maxReferenceImages": 9,
+            "supportsReferenceVideo": True,
+            "maxReferenceVideos": 3,
+            "supportsMotionVideo": False,
+            "taskTypes": [],
             "rules": [],
             "pricing": pricing_for_model("H3-768P"),
             "capabilitiesKnown": True,
@@ -64,6 +72,9 @@ def default_model_options(settings: Settings) -> list[dict]:
     ]
     if all(item["model"] != settings.model for item in options):
         proto = model_protocol(settings.model)
+        pricing = pricing_for_model(settings.model)
+        has_ref_video_price = bool(pricing and any(isinstance(t, dict) and t.get("refVideo") is not None for t in (pricing.get("tiers") or {}).values()))
+        supports_ref_video = proto == "minimax_h3" or has_ref_video_price
         options.append({
             "model": settings.model,
             "displayName": display_name_for_model(settings.model),
@@ -78,8 +89,12 @@ def default_model_options(settings: Settings) -> list[dict]:
             "draft": False,
             "textToVideo": True,
             "maxReferenceImages": 9,
+            "supportsReferenceVideo": supports_ref_video,
+            "maxReferenceVideos": 3 if supports_ref_video else 0,
+            "supportsMotionVideo": False,
+            "taskTypes": [],
             "rules": [],
-            "pricing": pricing_for_model(settings.model),
+            "pricing": pricing,
             "capabilitiesKnown": False,
         })
     return options
@@ -106,6 +121,8 @@ def normalize_video_model(item: dict) -> dict | None:
     gen_audio = [bool(v) for v in (item.get("generate_audio") or []) if isinstance(v, bool)]
     media_spec = item.get("media") if isinstance(item.get("media"), dict) else {}
     ref_img = media_spec.get("reference_image") if isinstance(media_spec.get("reference_image"), dict) else None
+    ref_vid = media_spec.get("reference_video") if isinstance(media_spec.get("reference_video"), dict) else None
+    motion_vid = media_spec.get("motion_video") if isinstance(media_spec.get("motion_video"), dict) else None
     supports_first = bool(media_spec.get("first_frame"))
     supports_last = bool(media_spec.get("last_frame"))
     if ref_img and isinstance(ref_img.get("max"), int) and ref_img["max"] > 0:
@@ -117,6 +134,26 @@ def normalize_video_model(item: dict) -> dict | None:
     else:
         image_input_mode = "reference"
         max_ref_images = 9
+    pricing = pricing_for_model(model_id)
+    has_ref_video_price = bool(pricing and any(isinstance(t, dict) and t.get("refVideo") is not None for t in (pricing.get("tiers") or {}).values()))
+    capabilities_known = item.get("capabilities_known") is not False
+    if protocol == "minimax_h3":
+        supports_ref_video = True
+        max_ref_videos = 3
+    elif ref_vid and isinstance(ref_vid.get("max"), int) and ref_vid["max"] > 0:
+        supports_ref_video = True
+        max_ref_videos = int(ref_vid["max"])
+    elif ref_vid is True:
+        supports_ref_video = True
+        max_ref_videos = 3
+    elif not capabilities_known and has_ref_video_price:
+        supports_ref_video = True
+        max_ref_videos = 3
+    else:
+        supports_ref_video = False
+        max_ref_videos = 0
+    supports_motion_video = bool(motion_vid)
+    task_types = [str(t).strip() for t in (item.get("task_types") or []) if isinstance(t, str) and t.strip()]
     rules = [str(r).strip() for r in (item.get("rules") or []) if isinstance(r, str) and r.strip()]
     draft_spec = item.get("draft") if isinstance(item.get("draft"), dict) else None
     return {
@@ -136,9 +173,13 @@ def normalize_video_model(item: dict) -> dict | None:
         "supportsFirstFrame": supports_first and model_id != "minimax-h3-job-a",
         "supportsLastFrame": supports_last,
         "maxReferenceImages": max_ref_images,
+        "supportsReferenceVideo": supports_ref_video,
+        "maxReferenceVideos": max_ref_videos,
+        "supportsMotionVideo": supports_motion_video,
+        "taskTypes": task_types,
         "rules": rules,
-        "pricing": pricing_for_model(model_id),
-        "capabilitiesKnown": item.get("capabilities_known") is not False,
+        "pricing": pricing,
+        "capabilitiesKnown": capabilities_known,
     }
 
 
@@ -235,8 +276,8 @@ class Provider:
             pass
         return models
 
-    async def upload_image_chunked(self, path: Path, mime: str = "image/png") -> str:
-        """Upload a local reference file via Huanling common video chunked upload (/v1/video-uploads)."""
+    async def upload_file_chunked(self, path: Path, mime: str = "image/png", label: str = "参考图") -> str:
+        """Upload a local reference file (image or video) via Huanling common video chunked upload (/v1/video-uploads)."""
         content = await asyncio.to_thread(path.read_bytes)
         meta = {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content), "mime": mime}
 
@@ -251,7 +292,7 @@ class Provider:
             if resp.status_code not in {200, 201}:
                 detail = _safe_error_detail(resp)
                 suffix = f"：{detail}" if detail else "，未创建视频生成任务"
-                raise Rejected(f"参考图分块会话创建失败（HTTP {resp.status_code}）{suffix}")
+                raise Rejected(f"{label}分块会话创建失败（HTTP {resp.status_code}）{suffix}")
             return resp.json()
 
         try:
@@ -262,7 +303,7 @@ class Provider:
                 offset = int(session.get("offset", 0))
                 chunk_bytes = int(session.get("chunk_bytes", 4 * 1024 * 1024))
                 if not isinstance(upload_id, str) or not upload_id or offset >= len(content):
-                    raise Rejected("参考图分块上传会话响应异常，未创建视频生成任务")
+                    raise Rejected(f"{label}分块上传会话响应异常，未创建视频生成任务")
                 chunk = content[offset : offset + chunk_bytes]
                 try:
                     put_resp = await self.client.put(
@@ -279,7 +320,7 @@ class Provider:
                     if put_resp.status_code not in {200, 201}:
                         detail = _safe_error_detail(put_resp)
                         suffix = f"：{detail}" if detail else "，未创建视频生成任务"
-                        raise Rejected(f"参考图分块上传失败（HTTP {put_resp.status_code}）{suffix}")
+                        raise Rejected(f"{label}分块上传失败（HTTP {put_resp.status_code}）{suffix}")
                     session = put_resp.json()
                 except httpx.TransportError as exc:
                     if retries < 2:
@@ -287,21 +328,24 @@ class Provider:
                         await asyncio.sleep(0.5)
                         session = await open_session()
                         continue
-                    raise Rejected(f"参考图分块上传中断（{type(exc).__name__}），未创建视频生成任务。") from exc
+                    raise Rejected(f"{label}分块上传中断（{type(exc).__name__}），未创建视频生成任务。") from exc
             url = session.get("url")
             parsed = urlsplit(url) if isinstance(url, str) else None
             if not parsed or parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
-                raise Rejected("上游未返回有效的 HTTPS 参考图地址，未创建视频生成任务")
+                raise Rejected(f"上游未返回有效的 HTTPS {label}地址，未创建视频生成任务")
             return url
         except Rejected:
             raise
         except httpx.TransportError as exc:
-            raise Rejected(f"参考图分块上传未能完成（{type(exc).__name__}），未创建视频生成任务。") from exc
+            raise Rejected(f"{label}分块上传未能完成（{type(exc).__name__}），未创建视频生成任务。") from exc
         except Exception as exc:
-            raise Rejected(f"参考图分块上传响应异常（{type(exc).__name__}），未创建视频生成任务。") from exc
+            raise Rejected(f"{label}分块上传响应异常（{type(exc).__name__}），未创建视频生成任务。") from exc
 
-    async def upload_image(self, path: Path, filename: str) -> str:
-        """Upload a local reference PNG to Huanling /v2/video_uploads before task submission."""
+    async def upload_image_chunked(self, path: Path, mime: str = "image/png") -> str:
+        return await self.upload_file_chunked(path, mime=mime, label="参考图")
+
+    async def upload_media_v2(self, path: Path, filename: str, mime: str = "image/png", label: str = "参考图") -> str:
+        """Upload a local reference image/video to Huanling /v2/video_uploads before task submission."""
         content = await asyncio.to_thread(path.read_bytes)
         last_exc: Exception | None = None
         for attempt in range(2):
@@ -309,18 +353,18 @@ class Provider:
                 response = await self.client.post(
                     f"{self.settings.api_base}/v2/video_uploads",
                     headers=self.headers,
-                    files={"file": (filename, content, "image/png")},
+                    files={"file": (filename, content, mime)},
                     timeout=httpx.Timeout(180, connect=15),
                     follow_redirects=False,
                 )
                 if response.status_code != 200:
                     detail = _safe_error_detail(response)
                     suffix = f"：{detail}" if detail else "，未创建视频生成任务"
-                    raise Rejected(f"参考图上传失败（HTTP {response.status_code}）{suffix}")
+                    raise Rejected(f"{label}上传失败（HTTP {response.status_code}）{suffix}")
                 url = response.json().get("url")
                 parsed = urlsplit(url) if isinstance(url, str) else None
                 if not parsed or parsed.scheme != "https" or not parsed.hostname:
-                    raise Rejected("上游未返回有效的 HTTPS 参考图地址，未创建视频生成任务")
+                    raise Rejected(f"上游未返回有效的 HTTPS {label}地址，未创建视频生成任务")
                 return url
             except Rejected:
                 raise
@@ -329,10 +373,13 @@ class Provider:
                 if attempt == 0:
                     await asyncio.sleep(0.5)
                     continue
-                raise Rejected(f"参考图上传未能完成（{type(exc).__name__}），未创建视频生成任务；请检查网络或代理状态后重试。") from exc
+                raise Rejected(f"{label}上传未能完成（{type(exc).__name__}），未创建视频生成任务；请检查网络或代理状态后重试。") from exc
             except Exception as exc:
-                raise Rejected(f"参考图上传响应异常（{type(exc).__name__}），未创建视频生成任务。") from exc
-        raise Rejected(f"参考图上传未能完成（{type(last_exc).__name__ if last_exc else 'Error'}），未创建视频生成任务。")
+                raise Rejected(f"{label}上传响应异常（{type(exc).__name__}），未创建视频生成任务。") from exc
+        raise Rejected(f"{label}上传未能完成（{type(last_exc).__name__ if last_exc else 'Error'}），未创建视频生成任务。")
+
+    async def upload_image(self, path: Path, filename: str) -> str:
+        return await self.upload_media_v2(path, filename, mime="image/png", label="参考图")
 
     async def submit(self, snapshot, request_id: str | None = None):
         protocol = snapshot.get("protocol") or model_protocol(str(snapshot.get("payload", {}).get("model", "")))
@@ -343,7 +390,9 @@ class Provider:
     async def _submit_common(self, snapshot: dict, request_id: str | None = None) -> str:
         payload = {k: v for k, v in snapshot["payload"].items() if v is not None}
         references = snapshot.get("references") or []
+        video_references = snapshot.get("videoReferences") or []
         image_input_mode = snapshot.get("imageInputMode") or "reference"
+        media: list[dict] = []
         if references:
             if image_input_mode == "first_last_frame" and len(references) > 2:
                 raise Rejected("该模型仅支持首帧/尾帧（最多 2 张图片），未创建视频生成任务")
@@ -357,7 +406,6 @@ class Provider:
                 if not path.is_file():
                     raise Rejected("参考图本地文件缺失，请重新上传后再生成")
                 local_files.append(path)
-            media = []
             for idx, (ref, path) in enumerate(zip(references, local_files)):
                 uploaded_url = await self.upload_image_chunked(path, mime="image/png")
                 ref_role = ref.get("role")
@@ -368,6 +416,28 @@ class Provider:
                 else:
                     role = "reference_image"
                 media.append({"role": role, "url": uploaded_url})
+        if video_references:
+            videos_dir = self.settings.directory / "videos"
+            local_videos: list[tuple[dict, Path, str]] = []
+            for vref in video_references:
+                video_id = vref.get("id")
+                ext = vref.get("ext") if vref.get("ext") in {".mp4", ".mov"} else ".mp4"
+                mime = vref.get("mime") if vref.get("mime") in {"video/mp4", "video/quicktime"} else ("video/quicktime" if ext == ".mov" else "video/mp4")
+                if not isinstance(video_id, str) or not re.fullmatch(r"[a-f0-9]{64}", video_id):
+                    raise Rejected("参考视频标识无效，未创建视频生成任务")
+                path = videos_dir / f"{video_id}{ext}"
+                if not path.is_file():
+                    raise Rejected("参考视频本地文件缺失，请重新上传后再生成")
+                local_videos.append((vref, path, mime))
+            for vref, path, mime in local_videos:
+                uploaded_url = await self.upload_file_chunked(path, mime=mime, label="参考视频")
+                ref_role = vref.get("role") if vref.get("role") in {"reference_video", "motion_video"} else "reference_video"
+                item: dict = {"role": ref_role, "url": uploaded_url}
+                dur = vref.get("duration")
+                if ref_role == "reference_video" and isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
+                    item["duration"] = round(float(dur), 2)
+                media.append(item)
+        if media:
             payload["media"] = media
 
         req_id = re.sub(r"[^a-zA-Z0-9_-]", "-", (request_id or ""))[:100]
@@ -424,8 +494,14 @@ class Provider:
     async def _submit_legacy_h3(self, snapshot):
         payload = {**snapshot["payload"]}
         references = snapshot.get("references") or []
+        video_references = snapshot.get("videoReferences") or []
         if len(references) > 9:
             raise Rejected("单个镜头最多引用 9 张参考图")
+        if len(video_references) > 3:
+            raise Rejected("MiniMax-H3 单个镜头最多引用 3 段参考视频")
+        if len(references) + len(video_references) > 12:
+            raise Rejected("MiniMax-H3 单个镜头参考图片和视频总数不能超过 12 个")
+        content = [item for item in payload.get("content", []) if item.get("type") == "text"]
         if references:
             images_dir = self.settings.directory / "images"
             local_files: list[tuple[str, Path]] = []
@@ -437,10 +513,36 @@ class Provider:
                 if not path.is_file():
                     raise Rejected("参考图本地文件缺失，请重新上传后再生成")
                 local_files.append((image_id, path))
-            content = [item for item in payload.get("content", []) if item.get("type") == "text"]
             for image_id, path in local_files:
                 uploaded_url = await self.upload_image(path, f"{image_id[:12]}.png")
                 content.append({"type": "image_url", "role": "reference_image", "image_url": {"url": uploaded_url}})
+        if video_references:
+            videos_dir = self.settings.directory / "videos"
+            local_videos: list[tuple[dict, str, Path, str, str]] = []
+            for vref in video_references:
+                video_id = vref.get("id")
+                ext = vref.get("ext") if vref.get("ext") in {".mp4", ".mov"} else ".mp4"
+                mime = vref.get("mime") if vref.get("mime") in {"video/mp4", "video/quicktime"} else ("video/quicktime" if ext == ".mov" else "video/mp4")
+                if not isinstance(video_id, str) or not re.fullmatch(r"[a-f0-9]{64}", video_id):
+                    raise Rejected("参考视频标识无效，未创建视频生成任务")
+                path = videos_dir / f"{video_id}{ext}"
+                if not path.is_file():
+                    raise Rejected("参考视频本地文件缺失，请重新上传后再生成")
+                local_videos.append((vref, video_id, path, ext, mime))
+            any_keep_audio = False
+            for vref, video_id, path, ext, mime in local_videos:
+                uploaded_url = await self.upload_media_v2(path, f"{video_id[:12]}{ext}", mime=mime, label="参考视频")
+                keep_audio = bool(vref.get("keepAudio", False))
+                any_keep_audio = any_keep_audio or keep_audio
+                content.append({
+                    "type": "video_url",
+                    "role": "reference_video",
+                    "video_url": {"url": uploaded_url},
+                    "has_audio": keep_audio,
+                })
+            if not any_keep_audio:
+                payload["use_original_audio"] = False
+        if references or video_references:
             payload["content"] = content
         try:
             response = await self.client.post(f"{self.settings.api_base}/v2/video_generation", headers=self.headers,

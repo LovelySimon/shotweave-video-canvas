@@ -1,8 +1,12 @@
-export type Kind = 'scene' | 'text' | 'note' | 'image';
+export type Kind = 'scene' | 'text' | 'note' | 'image' | 'video';
 export type ImageRole = 'character' | 'background' | 'style' | 'first_frame' | 'last_frame';
+export type VideoRole = 'reference_video' | 'motion_video';
 export const imageRoleLabels: Record<ImageRole, string> = { character: '人物', background: '场景', style: '风格', first_frame: '首帧', last_frame: '尾帧' };
+export const videoRoleLabels: Record<VideoRole, string> = { reference_video: '参考视频', motion_video: '动作视频' };
 export type ReferenceImage = { id: string; url: string; width: number; height: number; bytes: number };
 export type ImageSnapshot = ReferenceImage & { nodeId: string; title: string; role: ImageRole; description: string };
+export type ReferenceVideo = { id: string; url: string; posterUrl: string; mime: string; ext: string; width: number; height: number; duration: number; hasAudio: boolean; bytes: number };
+export type VideoSnapshot = ReferenceVideo & { nodeId: string; title: string; role: VideoRole; keepAudio: boolean; description: string };
 export type SceneModel = string;
 export type PricingTier = {
   standard: number;
@@ -33,6 +37,10 @@ export type ModelOption = {
   supportsFirstFrame?: boolean;
   supportsLastFrame?: boolean;
   maxReferenceImages?: number;
+  supportsReferenceVideo?: boolean;
+  maxReferenceVideos?: number;
+  supportsMotionVideo?: boolean;
+  taskTypes?: string[];
   rules?: string[];
   pricing?: ModelPricing | null;
   capabilitiesKnown?: boolean;
@@ -49,6 +57,7 @@ export type PriceEstimate = {
   unitPrice: number;
   total: number;
   refVideoUnitPrice?: number;
+  usingRefVideoRate?: boolean;
   note?: string;
   formattedUnit: string;
   formattedTotal: string;
@@ -120,13 +129,23 @@ export function findPricingTier(pricing: ModelPricing | null | undefined, resolu
   return values.length === 1 ? values[0] : null;
 }
 
-export function estimateSceneCost(spec: ModelOption | undefined, resolution: string, duration: number): PriceEstimate | null {
+export function estimateSceneCost(spec: ModelOption | undefined, resolution: string, duration: number, videoDurations?: number[]): PriceEstimate | null {
   const pricing = spec?.pricing;
   const tier = findPricingTier(pricing, resolution);
   if (!pricing || !tier) return null;
   const currency = pricing.currency || '¥';
-  const unitPrice = tier.standard;
-  const total = pricing.unit === 'job' ? unitPrice : Math.round(unitPrice * duration * 100) / 100;
+  const hasRefVideos = Boolean(videoDurations && videoDurations.length > 0);
+  const usingRefVideoRate = Boolean(hasRefVideos && tier.refVideo != null);
+  const unitPrice = usingRefVideoRate ? tier.refVideo! : tier.standard;
+  let total: number;
+  if (pricing.unit === 'job') {
+    total = unitPrice;
+  } else if (usingRefVideoRate && pricing.refVideoFormula === 'output_plus_input_seconds') {
+    const inputSeconds = (videoDurations || []).reduce((sum, item) => sum + Math.max(0, item), 0);
+    total = Math.round(unitPrice * (duration + inputSeconds) * 100) / 100;
+  } else {
+    total = Math.round(unitPrice * duration * 100) / 100;
+  }
   const unitLabel = pricing.unit === 'job' ? '次' : '秒';
   const unitStr = `${currency}${Number(unitPrice.toFixed(2)).toString()}/${unitLabel}`;
   return {
@@ -135,19 +154,27 @@ export function estimateSceneCost(spec: ModelOption | undefined, resolution: str
     unitPrice,
     total,
     refVideoUnitPrice: tier.refVideo,
+    usingRefVideoRate,
     note: tier.note,
     formattedUnit: unitStr,
     formattedTotal: formatMoney(total, currency),
   };
 }
-export type CanvasNode = { id: string; kind: Kind; title: string; prompt: string; x: number; y: number; duration?: number | null; model?: SceneModel | null; resolution?: string | null; aspectRatio?: string | null; imageId?: string | null; imageRole?: ImageRole | null };
-export type CanvasEdge = { id: string; source: string; target: string; kind: 'sequence' | 'text' | 'image'; order: number };
+export type CanvasNode = { id: string; kind: Kind; title: string; prompt: string; x: number; y: number; duration?: number | null; model?: SceneModel | null; resolution?: string | null; aspectRatio?: string | null; imageId?: string | null; imageRole?: ImageRole | null; videoId?: string | null; videoRole?: VideoRole | null; videoDuration?: number | null; keepAudio?: boolean | null };
+export type CanvasEdge = { id: string; source: string; target: string; kind: 'sequence' | 'text' | 'image' | 'video'; order: number };
 export type Graph = { title: string; brief: string; nodes: CanvasNode[]; edges: CanvasEdge[]; viewport: { x: number; y: number; zoom: number }; selectedVersions: Record<string, string>; sequenceStart: string | null };
 export type FilmExport = { id: string; projectId: string; title: string; clips: { sceneId: string; runId: string; title: string; version: number }[]; status: 'queued' | 'rendering' | 'ready' | 'failed'; error: string | null; createdAt: number; assetUrl: string | null };
 export type Project = { id: string; graph: Graph; revision: number; updatedAt: number };
-export type ProjectSummary = { id: string; title: string; updatedAt: number; sceneCount: number };
-export type Run = { id: string; projectId: string; sceneId: string; version: number; mode: 'demo' | 'live'; status: string; taskId: string | null; progress: number | null; error: string | null; assetUrl: string | null; posterUrl?: string | null; createdAt: number; updatedAt: number; snapshot: { title: string; scenePrompt: string; finalPrompt: string; protocol?: string; references?: ImageSnapshot[]; referenceTransport?: string; payload: { model: string; resolution: string; duration: number; ratio?: string; aspect_ratio?: string; prompt?: string; content?: { type: string; text: string }[] } } };
-export type Config = { mode: 'demo' | 'live'; configured: boolean; referenceImages?: { liveReady: boolean; maxBytes: number; maxCount?: number }; durationRange?: { min: number; max: number }; modelOptions?: ModelOption[]; modelsSource?: 'live' | 'fallback' | 'demo'; modelsError?: string | null; parameters: { model: string; resolution: string; duration: number; ratio: string } };
+export type ProjectSummary = {
+  id: string; title: string; updatedAt: number; sceneCount: number; revision: number;
+  runCount: number; activeRunCount: number; exportCount: number; activeExportCount: number;
+};
+export type ProjectDeletion = {
+  id: string; deleted: true; deletedAt: number;
+  removed: { runs: number; exports: number; threads: number; messages: number; approvals: number; images: number; videos?: number; files: number };
+};
+export type Run = { id: string; projectId: string; sceneId: string; version: number; mode: 'demo' | 'live'; status: string; taskId: string | null; progress: number | null; error: string | null; assetUrl: string | null; posterUrl?: string | null; createdAt: number; updatedAt: number; snapshot: { title: string; scenePrompt: string; finalPrompt: string; protocol?: string; references?: ImageSnapshot[]; videoReferences?: VideoSnapshot[]; referenceTransport?: string; payload: { model: string; resolution: string; duration: number; ratio?: string; aspect_ratio?: string; prompt?: string; content?: { type: string; text: string }[] } } };
+export type Config = { mode: 'demo' | 'live'; configured: boolean; referenceImages?: { liveReady: boolean; maxBytes: number; maxCount?: number }; referenceVideos?: { liveReady: boolean; maxBytes: number; maxCount?: number; minDuration?: number; maxDuration?: number }; durationRange?: { min: number; max: number }; modelOptions?: ModelOption[]; modelsSource?: 'live' | 'fallback' | 'demo'; modelsError?: string | null; parameters: { model: string; resolution: string; duration: number; ratio: string } };
 const MODEL_RESOLUTIONS: Record<string, string> = { 'minimax-h3-2K': '2K', 'H3-768P': '768P', 'MiniMax-H3': '768P' };
 export function sceneModel(node: CanvasNode, fallbackModel = 'minimax-h3-2K', fallbackResolution = '2K', options?: ModelOption[]): { model: SceneModel; resolution: string; spec?: ModelOption } {
   const byId = new Map((options || []).map(item => [item.model, item]));
@@ -216,6 +243,7 @@ export function edgeError(graph: Graph, candidate: CanvasEdge): string | null {
   if (graph.edges.some(e => e.kind === candidate.kind && e.source === a.id && e.target === b.id)) return '这两个节点已经连接';
   if (candidate.kind === 'text') return a.kind === 'text' && b.kind === 'scene' ? null : '文本引用只能从共享文本连接到镜头';
   if (candidate.kind === 'image') return a.kind === 'image' && b.kind === 'scene' ? null : '图片引用只能从参考图连接到镜头';
+  if (candidate.kind === 'video') return a.kind === 'video' && b.kind === 'scene' ? null : '视频引用只能从参考视频连接到镜头';
   if (a.kind !== 'scene' || b.kind !== 'scene') return '顺序线只能连接两个镜头';
   if (graph.edges.some(e => e.kind === 'sequence' && (e.source === a.id || e.target === b.id))) return '顺序不能分叉或汇合，请先断开旧顺序线';
   let current = b.id;
@@ -234,11 +262,16 @@ export function finalPrompt(graph: Graph, sceneId: string): string {
   const node = graph.nodes.find(n => n.id === sceneId);
   const refs = graph.edges.filter(e => e.kind === 'text' && e.target === sceneId).sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
   const images = imageReferences(graph, sceneId).map((n, i) => `[Picture ${i + 1} / 参考图 ${i + 1} · ${imageRoleLabels[n.imageRole || 'character']}：${n.title}]${n.prompt.trim() ? '\n' + n.prompt.trim() : ''}`);
-  return [graph.brief, ...refs.map(e => graph.nodes.find(n => n.id === e.source)?.prompt || ''), ...images, node?.prompt || ''].map(p => p.trim()).filter(Boolean).join('\n\n');
+  const videos = videoReferences(graph, sceneId).map((n, i) => `[Video ${i + 1} / 参考视频 ${i + 1} · ${videoRoleLabels[n.videoRole || 'reference_video']}：${n.title}]${n.prompt.trim() ? '\n' + n.prompt.trim() : ''}`);
+  return [graph.brief, ...refs.map(e => graph.nodes.find(n => n.id === e.source)?.prompt || ''), ...images, ...videos, node?.prompt || ''].map(p => p.trim()).filter(Boolean).join('\n\n');
 }
 
 export function imageReferences(graph: Graph, sceneId: string): CanvasNode[] {
   return graph.edges.filter(e => e.kind === 'image' && e.target === sceneId).sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)).map(e => graph.nodes.find(n => n.id === e.source)).filter((n): n is CanvasNode => n?.kind === 'image');
+}
+
+export function videoReferences(graph: Graph, sceneId: string): CanvasNode[] {
+  return graph.edges.filter(e => e.kind === 'video' && e.target === sceneId).sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)).map(e => graph.nodes.find(n => n.id === e.source)).filter((n): n is CanvasNode => n?.kind === 'video');
 }
 
 export function sequences(graph: Graph): CanvasNode[][] {
@@ -286,6 +319,22 @@ export function appendImageReferences(graph: Graph, sceneId: string, sourceIds: 
   return { ...graph, edges: [
     ...graph.edges.map(edge => order.has(edge.id) ? { ...edge, order: order.get(edge.id)! } : edge),
     ...additions.map((source, index): CanvasEdge => ({ id: id(), source, target: sceneId, kind: 'image', order: current.length + index })),
+  ] };
+}
+
+export function appendVideoReferences(graph: Graph, sceneId: string, sourceIds: string[], maxCount: number): Graph {
+  const current = graph.edges.filter(edge => edge.kind === 'video' && edge.target === sceneId)
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const existing = new Set(current.map(edge => edge.source));
+  const available = new Set(graph.nodes.filter(node => node.kind === 'video' && node.videoId).map(node => node.id));
+  const additions = [...new Set(sourceIds)].filter(source => available.has(source) && !existing.has(source));
+  if (!additions.length || !graph.nodes.some(node => node.id === sceneId && node.kind === 'scene')) return graph;
+  if (current.length + additions.length > maxCount) throw new Error('最多引用 ' + maxCount + ' 段参考视频');
+  if (graph.edges.length + additions.length > 600) throw new Error('项目最多保存 600 条连线');
+  const order = new Map(current.map((edge, index) => [edge.id, index]));
+  return { ...graph, edges: [
+    ...graph.edges.map(edge => order.has(edge.id) ? { ...edge, order: order.get(edge.id)! } : edge),
+    ...additions.map((source, index): CanvasEdge => ({ id: id(), source, target: sceneId, kind: 'video', order: current.length + index })),
   ] };
 }
 

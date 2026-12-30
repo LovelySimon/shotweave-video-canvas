@@ -9,10 +9,12 @@
 Pi 依赖已包含在项目的 `package.json`；安装或更新依赖后重启后端。模型配置写在项目 `.env`（不进入 Git 或画布备份）。DSH 托管后端时，启动前把 `CANVAS_AGENT_*` 一并传入后端；独立的 `start.ps1` 也会读取这些变量。
 
 ```env
-# 默认使用 Pi 内置 DeepSeek 模型。
+# 使用 Pi 内置的 DeepSeek 官方 provider（https://api.deepseek.com）。
+# BASE_URL 保持为空；API Key 从 DeepSeek 官方平台创建。
 CANVAS_AGENT_PROVIDER=deepseek
 CANVAS_AGENT_MODEL=deepseek-flash
-CANVAS_AGENT_API_KEY=你的模型 API Key
+CANVAS_AGENT_API_KEY=你的 DeepSeek 官方 API Key
+CANVAS_AGENT_BASE_URL=
 
 # 可选：调用其他 OpenAI-compatible /v1 端点。填写后改用自定义 provider。
 # CANVAS_AGENT_BASE_URL=https://example.com/v1
@@ -26,15 +28,7 @@ CANVAS_AGENT_THINKING_LEVEL=off
 # CANVAS_AGENT_NODE=C:\Program Files\nodejs\node.exe
 ```
 
-本机的模型网关若提供 OpenAI-compatible 的 `/v1`（例如 DSH 使用的本机 Magpie 网关），可配置为：
-
-```env
-CANVAS_AGENT_BASE_URL=http://127.0.0.1:3425/v1
-CANVAS_AGENT_MODEL=deepseek/deepseek-v4.1-flash
-CANVAS_AGENT_API_KEY=local-magpie
-```
-
-本地网关接受无 Key 请求时，`local-magpie` 只是满足 Pi 对非空 Key 的要求；网关是否要求认证由它自己的配置决定。该网关必须已经启动。若希望独立启动后端时也能使用，请直接配置一个始终可用的 DeepSeek 或其他 OpenAI-compatible API。
+希望改用其他服务时，填写可用的 OpenAI-compatible `/v1` 根地址、该服务提供的模型 ID 与 Key；此时 Pi 不再使用 DeepSeek 内置 provider。DeepSeek 官方配置应保持 `CANVAS_AGENT_BASE_URL` 为空，避免请求被送到本地代理或第三方网关。
 
 保存 `.env` 后，**重启后端**使配置生效：独立运行时重新执行 `start.ps1`；DSH 中停用再启用「镜织 ShotWeave」，或重启 DSH。画布中的助手配置提示不会显示 Key；`/api/assistant/status` 只返回 provider、模型名、是否已配置和失败原因。
 
@@ -50,13 +44,17 @@ CANVAS_AGENT_API_KEY=local-magpie
 
 对话线程按项目保存。刷新页面或重新打开后，在同一个浏览器中仍可继续未完成的历史对话。默认的「新对话」会生成新的线程；旧线程数据仍在本机数据目录中。
 
+每次模型请求会重建有界上下文：携带最近 6 条对话消息（约 3 轮），较早内容压缩为最多 2400 字符的本地摘要；过长的单条消息也会截断。摘要是提取式背景，不额外调用模型生成，涉及实时画布时仍以 `canvas_read` 的结果为准。新的 Pi 会话只在单轮内存中运行，不再把完整原始会话持续追加到磁盘并在下一轮全部发送。
+
+助手回复下方会显示本轮 token 统计：输入、缓存命中、输出、模型请求次数，以及按每次请求内容估算的 **Pi 固定开销**（系统指令和工具定义）、**画布上下文**（画面读取、工具参数与返回）和**对话文本**。输入与输出整数来自模型返回的 `usage`；API 不提供三段拆分，因此三类的比例由本地估算后按实际输入 token 分配，界面用“约”标识。
+
 ## 工具与边界
 
 Pi 运行在独立的 Node 子进程中，使用隔离的 `ResourceLoader`，不加载用户级 Pi 扩展、技能、项目文件或 Shell/文件工具；显式白名单仅有以下画布工具。工具直接访问本机镜织 HTTP API，遵循画布的校验与乐观锁版本号。
 
 | 工具 | 作用 |
 | --- | --- |
-| `canvas_read` | 读取当前项目的完整画布、节点 ID、连线、revision |
+| `canvas_read` | 默认读取紧凑节点索引、提示词预览、连线和 revision；可指定 `nodeIds` 与 `detail=full` 只读取相关节点的完整内容 |
 | `canvas_options` | 查看可用视频模型、分辨率、时长和画幅参数 |
 | `canvas_add_node` | 新建镜头、共享文本、参考图卡或备注 |
 | `canvas_update_node` | 改写标题、提示词、位置或镜头参数 |
@@ -65,14 +63,14 @@ Pi 运行在独立的 Node 子进程中，使用隔离的 `ResourceLoader`，不
 | `canvas_disconnect` | 按连线 ID 或端点断开连线 |
 | `canvas_set_project` | 修改项目名称或通用设定 `brief` |
 
-只读轮只注册 `canvas_read` 与 `canvas_options`。编辑轮才注册新增、更新、连接和提交删除申请等工具；后端还会核对每轮随机权限及项目范围，写入后的画布接口使用该权限校验。模型无法确认自己的删除申请：确认走独立的用户接口，按 `requestId` 幂等执行，并校验申请时的 `revision`。历史生成版本、成片和任务不会随节点删除。
+只读轮只注册 `canvas_read` 与 `canvas_options`。编辑轮才注册新增、更新、连接和提交删除申请等工具；后端还会核对每轮随机权限及项目范围，写入后的画布接口使用该权限校验。模型无法确认自己的删除申请：确认走独立的用户接口，按 `requestId` 幂等执行，并校验申请时的 `revision`。历史生成版本、成片和任务不会随节点删除。读取和写入工具对模型只返回本次决策需要的字段；写入回执保留节点身份、变化字段、revision 和必要的连线标识，不重复回传整段提示词或项目设定。
 
 当前版本不会调用生成、导出、重试、上传或删除成片接口，也不能操作其他项目。需要生成视频时，请用户自己在画布中确认并点击「生成」。
 
 ## 持久化与故障排查
 
-- 对话摘要保存在 `data/canvas.sqlite3` 的 `assistant_threads` / `assistant_messages` 表中，删除申请及结果保存在 `assistant_approvals` 表中；Pi 会话文件在 `data/assistant/sessions/`，单轮临时运行目录在每次请求结束后清理。这些运行数据都不进入项目备份 JSON。
+- 对话内容保存在 `data/canvas.sqlite3` 的 `assistant_threads` / `assistant_messages` 表中，token 统计保存在 `assistant_usage` 中，删除申请及结果保存在 `assistant_approvals` 表中。Pi 每轮使用内存会话，单轮临时运行目录在请求结束后清理；旧版本留下的 `data/assistant/sessions/` 文件不再被读取，删除项目时仍会清理其所属线程的旧文件。这些运行数据都不进入项目备份 JSON。
 - 模型未配置时，画布助手显示需要填写的变量，不会启动模型请求；`POST /api/assistant/chat` 返回 503。
-- 网络失败或模型错误会以中文错误条显示。若模型调用已经产生部分写入，工具成功时的画布修改已保存；可用画布备份回退。刷新后请以最新保存画布为准。
+- 网络失败或模型错误会以中文错误条显示。模型等待期间，界面会持续显示已等待时间；超过单轮时限后会明确提示超时并停止本次进程，不会自动重试。若模型调用已经产生部分写入，工具成功时的画布修改已保存；可用画布备份回退。刷新后请以最新保存画布为准。
 - 助手写入后，画布会采用服务端新版本并清空本地撤销栈。若同一时间手动改了画布，本地保存会检测到版本冲突，不会静默覆盖两边内容。
 - 发送前请等待画布显示「已保存」。如果模型网关或 API 不可用，助手不会自动换模型或重试提交，重新发送即可。

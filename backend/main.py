@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import threading
 import time
 import uuid
 import re
@@ -20,11 +21,12 @@ from . import assistant
 from .exports import ExportWorker, public_export
 from .models import (
     AssistantApprovalDecision, AssistantChat, AssistantDeleteRequest, CreateExport, CreateProject,
-    Generate, Graph, Mutation, RecoverTask, SaveProject, UploadImage,
+    DeleteProject, Generate, Graph, Mutation, RecoverTask, SaveProject, UploadImage,
 )
 from .images import decode_reference, extract_last_frame_png, public_image
+from .videos import MAX_VIDEO_BYTES, ALLOWED_VIDEO_MIMES, inspect_local_video_file, inspect_video_bytes, normalize_video_mime, public_video
 from .provider import LEGACY_H3_MODELS, LEGACY_H3_RESOLUTIONS, Provider, default_model_options, model_protocol
-from .store import Conflict, Store
+from .store import ACTIVE_EXPORT_STATUSES, ACTIVE_RUN_STATUSES, Conflict, Store
 from .worker import Worker
 
 
@@ -56,7 +58,10 @@ def create_app(settings: Settings | None = None, transport=None):
 
     app = FastAPI(title="镜织 ShotWeave · 视频画布", lifespan=lifespan)
     app.state.store, app.state.settings = store, settings
-    assistant_in_flight: set[str] = set()
+    assistant_in_flight: dict[str, str] = {}
+    # Serialises starting an assistant turn with project deletion so a deleted
+    # project cannot receive new assistant messages or a live Pi session.
+    assistant_lock = threading.Lock()
     assistant_policies: dict[str, dict] = {}
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
 
@@ -78,9 +83,17 @@ def create_app(settings: Settings | None = None, transport=None):
             expected = f"{request.url.scheme}://{request.headers.get('host')}"
             if origin and origin not in {expected, "http://localhost:5173", "http://127.0.0.1:5173"}:
                 return JSONResponse({"detail": "拒绝跨站写入"}, status_code=403)
-            if not request.headers.get("content-type", "").startswith("application/json"):
-                return JSONResponse({"detail": "写入请求必须使用 JSON"}, status_code=415)
-            limit = 3 * 1024 * 1024 if request.url.path == "/api/images" else 2 * 1024 * 1024
+            content_type = request.headers.get("content-type", "")
+            base_ct = content_type.split(";", 1)[0].strip().lower()
+            is_video_upload = request.url.path == "/api/videos" and request.method == "POST"
+            if is_video_upload:
+                if base_ct not in ALLOWED_VIDEO_MIMES:
+                    return JSONResponse({"detail": "参考视频上传仅支持 video/mp4 或 video/quicktime"}, status_code=415)
+                limit = MAX_VIDEO_BYTES
+            else:
+                if not content_type.startswith("application/json"):
+                    return JSONResponse({"detail": "写入请求必须使用 JSON"}, status_code=415)
+                limit = 3 * 1024 * 1024 if request.url.path == "/api/images" else 2 * 1024 * 1024
             raw = bytearray()
             async for chunk in request.stream():
                 raw.extend(chunk)
@@ -116,6 +129,7 @@ def create_app(settings: Settings | None = None, transport=None):
         catalog = getattr(app.state, "model_catalog", None) or {"models": default_model_options(settings), "source": "demo" if settings.mode == "demo" else "fallback", "error": None}
         return {"mode": settings.mode, "configured": settings.mode == "demo" or bool(settings.api_key),
                 "referenceImages": {"liveReady": True, "maxBytes": 2 * 1024 * 1024, "maxCount": 9},
+                "referenceVideos": {"liveReady": True, "maxBytes": MAX_VIDEO_BYTES, "maxCount": 3, "minDuration": 1, "maxDuration": 60},
                 "durationRange": {"min": 5, "max": 15},
                 "modelOptions": catalog["models"],
                 "modelsSource": catalog["source"],
@@ -135,28 +149,29 @@ def create_app(settings: Settings | None = None, transport=None):
 
     @app.post("/api/assistant/chat")
     async def assistant_chat(body: AssistantChat, request: Request):
-        project_or_404(body.projectId)
-        status = assistant.public_status(settings)
-        if not status["configured"]:
-            raise HTTPException(503, status["reason"] or "画布助手未配置")
-        if body.threadId in assistant_in_flight:
-            raise HTTPException(409, "此对话正在处理上一条请求，请等待完成或先停止。")
-        assistant.ensure_thread(store, body.projectId, body.threadId)
-        assistant_in_flight.add(body.threadId)
-        now = time.time()
-        for token in [key for key, value in assistant_policies.items() if now >= value["expiresAt"]]:
-            assistant_policies.pop(token, None)
-        policy_token = secrets.token_urlsafe(32)
-        assistant_policies[policy_token] = {
-            "projectId": body.projectId, "threadId": body.threadId, "writeMode": body.writeMode,
-            "expiresAt": now + settings.agent_timeout + 30,
-        }
-        try:
-            assistant.add_message(store, body.threadId, body.projectId, "user", body.message)
-        except BaseException:
-            assistant_in_flight.discard(body.threadId)
-            assistant_policies.pop(policy_token, None)
-            raise
+        with assistant_lock:
+            project_or_404(body.projectId)
+            status = assistant.public_status(settings)
+            if not status["configured"]:
+                raise HTTPException(503, status["reason"] or "画布助手未配置")
+            if body.threadId in assistant_in_flight:
+                raise HTTPException(409, "此对话正在处理上一条请求，请等待完成或先停止。")
+            assistant.ensure_thread(store, body.projectId, body.threadId)
+            assistant_in_flight[body.threadId] = body.projectId
+            now = time.time()
+            for token in [key for key, value in assistant_policies.items() if now >= value["expiresAt"]]:
+                assistant_policies.pop(token, None)
+            policy_token = secrets.token_urlsafe(32)
+            assistant_policies[policy_token] = {
+                "projectId": body.projectId, "threadId": body.threadId, "writeMode": body.writeMode,
+                "expiresAt": now + settings.agent_timeout + 30,
+            }
+            try:
+                user_message_id = assistant.add_message(store, body.threadId, body.projectId, "user", body.message)
+            except BaseException:
+                assistant_in_flight.pop(body.threadId, None)
+                assistant_policies.pop(policy_token, None)
+                raise
         api_base_url = str(request.base_url).rstrip("/")
 
         async def events():
@@ -164,12 +179,13 @@ def create_app(settings: Settings | None = None, transport=None):
                 async for event in assistant.stream_assistant(
                     settings=settings, store=store, project_id=body.projectId, thread_id=body.threadId,
                     message=body.message, api_base_url=api_base_url, write_mode=body.writeMode,
-                    policy_token=policy_token,
+                    policy_token=policy_token, current_message_id=user_message_id,
                 ):
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             finally:
-                assistant_in_flight.discard(body.threadId)
-                assistant_policies.pop(policy_token, None)
+                with assistant_lock:
+                    assistant_in_flight.pop(body.threadId, None)
+                    assistant_policies.pop(policy_token, None)
 
         return StreamingResponse(events(), media_type="text/event-stream", headers={
             "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
@@ -257,11 +273,98 @@ def create_app(settings: Settings | None = None, transport=None):
             raise HTTPException(404, "图片不存在，请重新上传")
         return FileResponse(path, media_type="image/png")
 
+    def _save_reference_video(db, request_id: str, video_id: str, ext: str, mime: str, raw: bytes, poster: bytes, width: int, height: int, duration: float, has_audio: bool) -> dict:
+        media_path = store.videos / f"{video_id}{ext}"
+        poster_path = store.videos / f"{video_id}.png"
+        if not media_path.exists():
+            partial = store.videos / f"{request_id}.media.part"
+            try:
+                partial.write_bytes(raw)
+                partial.replace(media_path)
+            finally:
+                partial.unlink(missing_ok=True)
+        if not poster_path.exists():
+            partial_p = store.videos / f"{request_id}.poster.part"
+            try:
+                partial_p.write_bytes(poster)
+                partial_p.replace(poster_path)
+            finally:
+                partial_p.unlink(missing_ok=True)
+        db.execute(
+            "INSERT OR IGNORE INTO reference_videos VALUES(?,?,?,?,?,?,?,?,?)",
+            (video_id, ext, mime, width, height, duration, 1 if has_audio else 0, len(raw), time.time()),
+        )
+        return public_video(dict(db.execute("SELECT * FROM reference_videos WHERE id=?", (video_id,)).fetchone()))
+
+    @app.post("/api/videos")
+    async def upload_video(request: Request):
+        import hashlib
+        request_id = request.headers.get("x-request-id", "").strip()
+        if not re.fullmatch(r"^[a-zA-Z0-9_-]{16,100}$", request_id):
+            raise HTTPException(422, "缺少有效的 X-Request-Id 请求标识")
+        raw = await request.body()
+        try:
+            mime, _ = normalize_video_mime(request.headers.get("content-type"))
+        except ValueError as exc:
+            raise HTTPException(415, str(exc)) from exc
+        raw_hash = hashlib.sha256(raw).hexdigest()
+        with store.transaction() as db:
+            fingerprint, previous = store.replay(db, request_id, {"op": "upload-video", "mime": mime, "sha256": raw_hash, "bytes": len(raw)})
+            if previous is not None:
+                return previous
+            try:
+                video_id, ext, mime, content, poster, width, height, duration, has_audio = inspect_video_bytes(raw, mime)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            result = _save_reference_video(db, request_id, video_id, ext, mime, content, poster, width, height, duration, has_audio)
+            store.remember(db, request_id, fingerprint, result)
+            return result
+
+    @app.get("/api/videos/{video_id}")
+    def reference_video(video_id: str):
+        if not re.fullmatch(r"[a-f0-9]{64}", video_id):
+            raise HTTPException(404, "参考视频不存在")
+        rows = store.read("SELECT ext,mime FROM reference_videos WHERE id=?", (video_id,))
+        if not rows:
+            raise HTTPException(404, "参考视频不存在，请重新上传")
+        path = store.videos / f"{video_id}{rows[0]['ext']}"
+        if not path.is_file():
+            raise HTTPException(404, "参考视频文件缺失，请重新上传")
+        return FileResponse(path, media_type=rows[0]["mime"])
+
+    @app.get("/api/videos/{video_id}/poster")
+    def reference_video_poster(video_id: str):
+        if not re.fullmatch(r"[a-f0-9]{64}", video_id):
+            raise HTTPException(404, "参考视频封面不存在")
+        path = store.videos / f"{video_id}.png"
+        if not path.is_file() or not store.read("SELECT id FROM reference_videos WHERE id=?", (video_id,)):
+            raise HTTPException(404, "参考视频封面不存在")
+        return FileResponse(path, media_type="image/png")
+
     @app.get("/api/projects")
     def projects():
-        return [{"id": row["id"], "title": json.loads(row["graph"])["title"], "updatedAt": row["updated_at"],
-                 "sceneCount": sum(n["kind"] == "scene" for n in json.loads(row["graph"])["nodes"])}
-                for row in store.read("SELECT * FROM projects ORDER BY updated_at DESC")]
+        run_marks = ",".join("?" for _ in ACTIVE_RUN_STATUSES)
+        export_marks = ",".join("?" for _ in ACTIVE_EXPORT_STATUSES)
+        rows = store.read(
+            f"SELECT p.*, "
+            f"(SELECT COUNT(*) FROM runs r WHERE r.project_id=p.id) AS run_count, "
+            f"(SELECT COUNT(*) FROM runs r WHERE r.project_id=p.id AND r.status IN ({run_marks})) AS active_run_count, "
+            f"(SELECT COUNT(*) FROM exports e WHERE e.project_id=p.id) AS export_count, "
+            f"(SELECT COUNT(*) FROM exports e WHERE e.project_id=p.id AND e.status IN ({export_marks})) AS active_export_count "
+            f"FROM projects p ORDER BY p.updated_at DESC",
+            (*ACTIVE_RUN_STATUSES, *ACTIVE_EXPORT_STATUSES),
+        )
+        result = []
+        for row in rows:
+            graph = json.loads(row["graph"])
+            result.append({
+                "id": row["id"], "title": graph["title"], "updatedAt": row["updated_at"],
+                "sceneCount": sum(node["kind"] == "scene" for node in graph["nodes"]),
+                "revision": row["revision"], "runCount": row["run_count"],
+                "activeRunCount": row["active_run_count"], "exportCount": row["export_count"],
+                "activeExportCount": row["active_export_count"],
+            })
+        return result
 
     @app.post("/api/projects")
     def create(body: CreateProject):
@@ -303,6 +406,16 @@ def create_app(settings: Settings | None = None, transport=None):
             store.remember(db, body.requestId, fingerprint, result)
             return result
 
+    @app.delete("/api/projects/{project_id}")
+    def delete_project(project_id: str, body: DeleteProject):
+        with assistant_lock:
+            if project_id in assistant_in_flight.values():
+                raise HTTPException(409, "此项目有正在运行的 AI 助手对话，请等待完成或停止后再删除")
+            try:
+                return store.delete_project(project_id, body.requestId, body.revision)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+
     @app.get("/api/runs")
     def runs(projectId: str):
         project_or_404(projectId)
@@ -337,6 +450,15 @@ def create_app(settings: Settings | None = None, transport=None):
                         raise HTTPException(422, f"参考图「{image.title}」尚未上传或已缺失，请重新上传")
                     references.append({**public_image(dict(rows)), "nodeId": image.id, "title": image.title,
                                        "role": image.imageRole or "character", "description": image.prompt})
+                video_references = []
+                for video in graph.video_references(scene_id):
+                    vrow = db.execute("SELECT * FROM reference_videos WHERE id=?", (video.videoId,)).fetchone()
+                    if not vrow or not (store.videos / f"{video.videoId}{vrow['ext']}").is_file():
+                        raise HTTPException(422, f"参考视频「{video.title}」尚未上传或已缺失，请重新上传")
+                    video_references.append({**public_video(dict(vrow)), "nodeId": video.id, "title": video.title,
+                                             "role": video.videoRole or "reference_video",
+                                             "keepAudio": bool(video.keepAudio),
+                                             "description": video.prompt})
                 catalog_models = {m["model"]: m for m in (getattr(app.state, "model_catalog", None) or {}).get("models", [])}
                 model = node.model if node.model is not None else settings.model
                 spec = catalog_models.get(model)
@@ -356,21 +478,49 @@ def create_app(settings: Settings | None = None, transport=None):
                             raise HTTPException(422, "首帧和尾帧各最多只能连接 1 张图片")
                         if spec and not spec.get("supportsFirstFrame", True) and "first_frame" in frame_roles:
                             raise HTTPException(422, f"模型 {model} 不支持单独使用「首帧」，请将尾帧图卡用途切换为「人物」或「场景」，或更换支持首帧的模型")
-                elif len(references) > 9:
-                    raise HTTPException(422, "单个镜头最多引用 9 张参考图")
+                    if video_references:
+                        if spec and spec.get("capabilitiesKnown", True) and not spec.get("supportsReferenceVideo") and not spec.get("supportsMotionVideo"):
+                            raise HTTPException(422, f"模型 {model} 不支持参考视频（V2V），请切换为 Seedance / HappyWan / MiniMax-H3 等支持参考视频的模型")
+                        max_ref_videos = spec.get("maxReferenceVideos", 3) if spec else 3
+                        ref_vid_count = sum(1 for v in video_references if v["role"] == "reference_video")
+                        if max_ref_videos > 0 and ref_vid_count > max_ref_videos:
+                            raise HTTPException(422, f"模型 {model} 单个镜头最多引用 {max_ref_videos} 段参考视频")
+                        motion_count = sum(1 for v in video_references if v["role"] == "motion_video")
+                        if motion_count > 1:
+                            raise HTTPException(422, "单个镜头最多连接 1 段动作视频（motion_video）")
+                        if motion_count and spec and spec.get("capabilitiesKnown", True) and not spec.get("supportsMotionVideo"):
+                            raise HTTPException(422, f"模型 {model} 不支持动作控制视频（motion_video），请将视频用途切换为「参考视频」")
+                else:
+                    if len(references) > 9:
+                        raise HTTPException(422, "单个镜头最多引用 9 张参考图")
+                    if len(video_references) > 3:
+                        raise HTTPException(422, "MiniMax-H3 单个镜头最多引用 3 段参考视频")
+                    if len(references) + len(video_references) > 12:
+                        raise HTTPException(422, "MiniMax-H3 单个镜头参考图与参考视频总数不能超过 12 个")
+                    if video_references:
+                        for vref in video_references:
+                            if vref["duration"] < 2.0 or vref["duration"] > 15.0:
+                                raise HTTPException(422, f"MiniMax-H3 要求每段参考视频时长为 2–15 秒，当前「{vref['title']}」为 {vref['duration']} 秒")
+                        total_video_dur = sum(float(vref["duration"]) for vref in video_references)
+                        if total_video_dur > 15.0:
+                            raise HTTPException(422, f"MiniMax-H3 单个镜头参考视频总时长不能超过 15 秒（当前合计 {total_video_dur:.1f} 秒）")
+                        total_bytes = sum(int(r["bytes"]) for r in references) + sum(int(v["bytes"]) for v in video_references)
+                        if total_bytes > 128 * 1024 * 1024:
+                            raise HTTPException(422, "MiniMax-H3 单个镜头所有参考素材总大小不能超过 128 MB")
                 if settings.mode == "live" and len(prompt) > 7000:
                     raise HTTPException(422, "最终提示词不能超过 7000 字符")
                 duration = node.duration if node.duration is not None else settings.duration
+                has_media = bool(references or video_references)
                 if protocol == "minimax_h3":
-                    transport_kind = ("demo-only" if settings.mode == "demo" else "video_uploads") if references else "none"
+                    transport_kind = ("demo-only" if settings.mode == "demo" else "video_uploads") if has_media else "none"
                     resolution = LEGACY_H3_RESOLUTIONS[node.model] if node.model in LEGACY_H3_RESOLUTIONS else settings.resolution
                     payload = {**settings.parameters, "model": model, "resolution": resolution, "duration": duration,
                                "content": [{"type": "text", "text": prompt}]}
                     snapshots.append((scene_id, {"title": node.title, "scenePrompt": node.prompt, "finalPrompt": prompt,
-                                               "references": references, "referenceTransport": transport_kind,
-                                               "payload": payload}))
+                                               "references": references, "videoReferences": video_references,
+                                               "referenceTransport": transport_kind, "payload": payload}))
                 else:
-                    transport_kind = ("demo-only" if settings.mode == "demo" else "video_uploads_chunked") if references else "none"
+                    transport_kind = ("demo-only" if settings.mode == "demo" else "video_uploads_chunked") if has_media else "none"
                     resolution = node.resolution or (spec["resolution"] if spec else settings.resolution)
                     aspect_ratio = node.aspectRatio or (
                         ("16:9" if "16:9" in spec["aspectRatios"] else spec["aspectRatios"][0])
@@ -382,8 +532,8 @@ def create_app(settings: Settings | None = None, transport=None):
                         payload["aspect_ratio"] = aspect_ratio
                     snapshots.append((scene_id, {"title": node.title, "scenePrompt": node.prompt, "finalPrompt": prompt,
                                                "protocol": "common", "imageInputMode": image_input_mode,
-                                               "references": references, "referenceTransport": transport_kind,
-                                               "payload": payload}))
+                                               "references": references, "videoReferences": video_references,
+                                               "referenceTransport": transport_kind, "payload": payload}))
             result, now = [], time.time()
             for scene_id, snapshot in snapshots:
                 run_id = str(uuid.uuid4())
@@ -453,6 +603,28 @@ def create_app(settings: Settings | None = None, transport=None):
                     partial.unlink(missing_ok=True)
             db.execute("INSERT OR IGNORE INTO reference_images VALUES(?,?,?,?,?)", (image_id, width, height, len(content), time.time()))
             result = public_image(dict(db.execute("SELECT * FROM reference_images WHERE id=?", (image_id,)).fetchone()))
+            store.remember(db, body.requestId, fingerprint, result)
+            return result
+
+    @app.post("/api/runs/{run_id}/as-reference-video")
+    def promote_run_as_reference_video(run_id: str, body: Mutation):
+        with store.transaction() as db:
+            fingerprint, previous = store.replay(db, body.requestId, {"op": "promote-reference-video", "runId": run_id})
+            if previous is not None:
+                return previous
+            row = db.execute("SELECT id,status FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "任务不存在")
+            if row["status"] != "saved":
+                raise HTTPException(422, "该视频尚未归档完成，暂无法设为参考视频")
+            video_path = store.assets / f"{run_id}.mp4"
+            if not video_path.is_file():
+                raise HTTPException(404, "归档视频文件缺失，无法设为参考视频")
+            try:
+                video_id, ext, mime, content, poster, width, height, duration, has_audio = inspect_local_video_file(video_path, "video/mp4")
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            result = _save_reference_video(db, body.requestId, video_id, ext, mime, content, poster, width, height, duration, has_audio)
             store.remember(db, body.requestId, fingerprint, result)
             return result
 

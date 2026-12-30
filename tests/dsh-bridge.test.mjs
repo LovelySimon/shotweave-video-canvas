@@ -78,7 +78,7 @@ test('bridge preserves request IDs, server statuses, and media Range without for
       res.end('data: {"type":"done","text":"好的"}\n\n');
       return;
     }
-    if (req.method === 'PUT') writes.push(JSON.parse(input));
+    if (req.method === 'PUT' || req.method === 'DELETE') writes.push(JSON.parse(input));
     res.writeHead(req.method === 'PUT' ? 409 : 200, { 'content-type': 'application/json' });
     res.end('{"detail":"test"}');
   });
@@ -87,6 +87,10 @@ test('bridge preserves request IDs, server statuses, and media Range without for
   assert.equal(write.status, 409);
   assert.equal(write.headers.has('set-cookie'), false);
   assert.deepEqual(writes, [data]);
+  const deletion = await call('/api/projects/id', { method: 'DELETE', headers: { 'content-type': 'application/json', cookie: 'dsh=private' }, body: JSON.stringify(data) });
+  assert.equal(deletion.status, 200);
+  assert.equal(deletion.headers.has('set-cookie'), false);
+  assert.deepEqual(writes, [data, data]);
   const movie = await call('/api/assets/run?download=true', { headers: { range: 'bytes=0-3' } });
   assert.equal(movie.status, 206);
   assert.equal(movie.headers.get('content-range'), 'bytes 0-3/8');
@@ -109,9 +113,13 @@ test('bridge rejects non-owner, unrelated paths, oversized uploads, and writes t
   assert.equal((await call('/api/config', { headers: { 'sec-fetch-site': 'cross-site' } })).status, 403);
   assert.equal((await call('/api/docs')).status, 404);
   assert.equal((await call('/api/projects/%2fconfig')).status, 404);
-  assert.equal((await call('/api/config', { method: 'DELETE' })).status, 405);
+  assert.equal((await call('/api/config', { method: 'PATCH' })).status, 405);
+  assert.equal((await call('/api/config', { method: 'DELETE' })).status, 404);
   assert.equal((await call('/api/projects', { method: 'POST', body: '{}' })).status, 415);
   const headers = { 'content-type': 'application/json' };
+  assert.equal((await call('/api/projects/id', { method: 'DELETE', body: '{}' })).status, 415);
+  assert.equal((await call('/api/projects', { method: 'DELETE', headers, body: '{}' })).status, 404);
+  assert.equal((await call('/api/projects/id/extra', { method: 'DELETE', headers, body: '{}' })).status, 404);
   assert.equal((await call('/api/images', { method: 'POST', headers, body: 'a'.repeat(3 * 1024 * 1024 + 1) })).status, 413);
   assert.equal((await call('/api/projects', { method: 'POST', headers, body: '{}' })).status, 502);
   assert.deepEqual(seen, [['GET', '/api/config']]);

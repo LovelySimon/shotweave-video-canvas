@@ -92,7 +92,7 @@ function startMockModel() {
   return { server, observations };
 }
 
-test('Pi canvas assistant uses only canvas tools, persists its session, and updates the real project', { timeout: 60000 }, async t => {
+test('Pi canvas assistant uses bounded history, compact tools, usage metrics, and updates the real project', { timeout: 60000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'shotweave-pi-agent-test-'));
   const mock = startMockModel();
   mock.server.listen(0, '127.0.0.1');
@@ -155,6 +155,13 @@ test('Pi canvas assistant uses only canvas tools, persists its session, and upda
   assert.ok(!first.some(event => event.type === 'error'), JSON.stringify(first.filter(event => event.type === 'error')));
   assert.ok(first.some(event => event.type === 'tool_end' && event.changed === true));
   assert.equal(first.at(-1)?.type, 'done');
+  const firstUsage = first.at(-1)?.usage;
+  assert.equal(firstUsage.promptTokens, 100);
+  assert.equal(firstUsage.outputTokens, 50);
+  assert.equal(firstUsage.totalTokens, 150);
+  assert.equal(firstUsage.modelRequests, 5);
+  assert.equal(firstUsage.toolCalls, 4);
+  assert.equal(firstUsage.piFixedEstimate + firstUsage.canvasEstimate + firstUsage.conversationEstimate, 100);
   const saved = await fetch(`${base}/api/projects/${project.id}`).then(response => response.json());
   assert.ok(saved.revision > 1);
   const scene = saved.graph.nodes.find(node => node.kind === 'scene');
@@ -167,8 +174,10 @@ test('Pi canvas assistant uses only canvas tools, persists its session, and upda
   const history = await fetch(`${base}/api/assistant/messages?projectId=${project.id}&threadId=${threadId}`).then(response => response.json());
   assert.deepEqual(history.map(message => message.role), ['user', 'assistant']);
   assert.ok(history[1].content.includes('已有镜头'));
+  assert.equal(history[1].usage.totalTokens, 150);
   const second = await chat('继续改一下标题');
   assert.ok(!second.some(event => event.type === 'error'));
+  assert.equal(second.at(-1)?.usage.totalTokens, 30);
   assert.equal(mock.observations.requests, 6); // add, update, add text, connect, final, then one resume turn
   assert.equal(mock.observations.historySeen, true);
   assert.ok(mock.observations.authorization.every(value => value === 'Bearer test-pi-key'));

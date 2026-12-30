@@ -8,15 +8,15 @@
 ## 1. 基础连接与请求约束
 
 - **Base URL**：`http://127.0.0.1:8000`（仅监听 loopback；`TrustedHostMiddleware` 仅放行 `localhost`、`127.0.0.1`、`testserver`）。
-- **请求头要求**（所有 `POST` / `PUT`）：
+- **请求头要求**（所有 `POST` / `PUT` / `DELETE`）：
   - `Content-Type: application/json`（否则 `415`）。
   - 不要携带外部 `Origin` 请求头（本机 Python / `curl` 不带 `Origin` 即可；非同源 `Origin` 返回 `403`）。
   - 请求体大小上限：`/api/images` 为 **3 MB**，其余写接口为 **2 MB**（否则 `413`）。
 - **幂等防重 `requestId`**：
-  - 所有 `POST` / `PUT` 请求体**必须**携带 `requestId`，格式匹配正则 `^[a-zA-Z0-9_-]{16,100}$`（推荐 `str(uuid.uuid4())`）。
+  - 所有 `POST` / `PUT` / `DELETE` 请求体**必须**携带 `requestId`，格式匹配正则 `^[a-zA-Z0-9_-]{16,100}$`（推荐 `str(uuid.uuid4())`）。
   - 同一 `requestId` 携带相同参数重放会直接返回原响应；同一 `requestId` 携带不同参数返回 `409 Conflict`。
 - **严格校验（`StrictModel`）**：所有输入模型均设置 `extra="forbid"`，**禁止传入未声明的多余字段**（否则 `422`）。
-- **计费红线**：在 `VIDEO_MODE=live` 下，**严禁未经用户明确指示调用 `POST /api/runs`**（该接口会真实向模型服务提交并产生计费）；其余 `GET`、`PUT /api/projects/...`、`POST /api/images` 等操作均不触发视频生成计费。
+- **计费红线**：在 `VIDEO_MODE=live` 下，**严禁未经用户明确指示调用 `POST /api/runs`**（该接口会真实向模型服务提交并产生计费）；其余 `GET`、`PUT /api/projects/...`、`POST /api/images` 等操作均不触发视频生成计费。`DELETE /api/projects/{project_id}` 不调用上游生成接口，但会永久删除本地项目数据，调用前须经用户明确确认。
 
 ---
 
@@ -25,10 +25,11 @@
 | 操作 | 方法与路径 | 说明与关键参数 |
 | --- | --- | --- |
 | 服务配置与状态 | `GET /api/config` | 返回 `mode`（`demo`/`live`）、`configured`、`referenceImages`（`liveReady`、`maxBytes`、`maxCount`）、`durationRange`（`min=5, max=15`）、`parameters`（`model`, `resolution`, `duration`, `ratio`） |
-| 项目列表 | `GET /api/projects` | 返回 `[{id, title, updatedAt, sceneCount}]`，按 `updated_at DESC` 排序 |
+| 项目列表 | `GET /api/projects` | 返回 `[{id, title, updatedAt, sceneCount, revision, runCount, activeRunCount, exportCount, activeExportCount}]`，按 `updated_at DESC` 排序 |
 | 新建项目 | `POST /api/projects` | Body: `{"requestId", "graph"}`（新项目 `graph.selectedVersions` 必须为 `{}`）。返回 `{"id", "graph", "revision": 1, "updatedAt"}` |
 | 获取项目详情 | `GET /api/projects/{project_id}` | 返回 `{"id", "graph", "revision", "updatedAt"}` |
 | **修改/保存画布** | `PUT /api/projects/{project_id}` | Body: `{"requestId", "revision", "graph"}`。乐观锁校验 `revision`（不匹配返回 `409`）；成功返回 `{"id", "revision": revision+1, "updatedAt"}` |
+| **删除项目** | `DELETE /api/projects/{project_id}` | Body: `{"requestId", "revision"}`。`revision` 必须与当前项目一致（否则 `409`）；项目不存在返回 `404`；有活动生成/导出任务或正在运行的 AI 助手对话返回 `409`。成功返回 `{"id", "deleted": true, "deletedAt", "removed": {...}}`，同一 `requestId` 可安全重放 |
 | 上传参考图 | `POST /api/images` | Body: `{"requestId", "dataUrl"}`。仅支持静态 PNG/JPEG/WebP（≤ 2 MB、≤ 1600 万像素），后端自动去元数据重编码为 PNG 并按内容 SHA-256 存储，返回 `{"id", "url", "width", "height", "bytes"}` |
 | 读取参考图 | `GET /api/images/{image_id}` | `image_id` 为 64 位小写 hex |
 | 查询项目任务 | `GET /api/runs?projectId={project_id}` | 返回该项目全部历史与进行中任务（按 `created_at DESC, version DESC`） |
@@ -39,6 +40,8 @@
 | 提交整片导出 | `POST /api/exports` | Body: `{"requestId", "projectId", "revision", "sequenceStart", "runIds"}`。用当前播放链首镜头和有序的已选版本提交，202 返回队列记录，同一请求可重放 |
 | 查询导出记录 | `GET /api/exports?projectId={project_id}` | 返回最近 30 条记录，含固定的版本顺序、状态及完成后的 `assetUrl` |
 | 播放或下载整片 | `GET /api/exports/{export_id}/video` | 仅已完成记录可用，支持 Range，`?download=true` 触发下载 |
+
+删除项目会在一个本地事务中移除项目画布、全部生成任务记录与对应的成片/封面文件、全部整片导出记录与视频文件、关联的 AI 助手线程/消息/待确认申请及已记录的 Pi 会话文件。参考图按引用关系清理：只有不再出现在任何剩余项目画布或剩余任务快照中的图片才会从数据库和磁盘删除；被其他项目或历史任务共用的图片会保留。活动任务不会被删除接口取消，需等待其结束后再删除。文件在数据库事务提交后清理，若此时单个文件清理失败，项目仍已不可访问，极端情况下可能留下无法通过 API 访问的孤立文件。
 
 ---
 

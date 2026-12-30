@@ -10,7 +10,7 @@ class StrictModel(BaseModel):
 
 class CanvasNode(StrictModel):
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
-    kind: Literal["scene", "text", "note", "image"]
+    kind: Literal["scene", "text", "note", "image", "video"]
     title: str = Field(max_length=120)
     prompt: str = Field(default="", max_length=12000)
     x: float = Field(ge=-100000, le=100000)
@@ -21,13 +21,17 @@ class CanvasNode(StrictModel):
     aspectRatio: str | None = Field(default=None, max_length=24)
     imageId: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     imageRole: Literal["character", "background", "style", "first_frame", "last_frame"] | None = None
+    videoId: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    videoRole: Literal["reference_video", "motion_video"] | None = None
+    videoDuration: float | None = Field(default=None, gt=0, le=60)
+    keepAudio: bool | None = None
 
 
 class CanvasEdge(StrictModel):
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     source: str
     target: str
-    kind: Literal["sequence", "text", "image"]
+    kind: Literal["sequence", "text", "image", "video"]
     order: int = Field(default=0, ge=0, le=10000)
 
 
@@ -66,6 +70,9 @@ class Graph(StrictModel):
             elif edge.kind == "image":
                 if a.kind != "image" or b.kind != "scene":
                     raise ValueError("图片引用只能从参考图连接到镜头")
+            elif edge.kind == "video":
+                if a.kind != "video" or b.kind != "scene":
+                    raise ValueError("视频引用只能从参考视频连接到镜头")
             else:
                 if a.kind != "scene" or b.kind != "scene":
                     raise ValueError("顺序线只能连接镜头")
@@ -103,13 +110,21 @@ class Graph(StrictModel):
         by_id = {n.id: n for n in self.nodes}
         refs = sorted((e for e in self.edges if e.target == scene_id and e.kind == "text"), key=lambda e: (e.order, e.id))
         images = self.image_references(scene_id)
+        videos = self.video_references(scene_id)
         roles = {"character": "人物", "background": "场景", "style": "风格", "first_frame": "首帧", "last_frame": "尾帧"}
+        video_roles = {"reference_video": "参考视频", "motion_video": "动作视频"}
         descriptions = [f"[Picture {i + 1} / 参考图 {i + 1} · {roles[n.imageRole or 'character']}：{n.title}]" + (f"\n{n.prompt.strip()}" if n.prompt.strip() else "") for i, n in enumerate(images)]
-        return "\n\n".join(part.strip() for part in [self.brief, *(by_id[e.source].prompt for e in refs), *descriptions, scene.prompt] if part.strip())
+        video_descriptions = [f"[Video {i + 1} / 参考视频 {i + 1} · {video_roles[n.videoRole or 'reference_video']}：{n.title}]" + (f"\n{n.prompt.strip()}" if n.prompt.strip() else "") for i, n in enumerate(videos)]
+        return "\n\n".join(part.strip() for part in [self.brief, *(by_id[e.source].prompt for e in refs), *descriptions, *video_descriptions, scene.prompt] if part.strip())
 
     def image_references(self, scene_id: str) -> list[CanvasNode]:
         by_id = {n.id: n for n in self.nodes}
         refs = sorted((e for e in self.edges if e.target == scene_id and e.kind == "image"), key=lambda e: (e.order, e.id))
+        return [by_id[e.source] for e in refs]
+
+    def video_references(self, scene_id: str) -> list[CanvasNode]:
+        by_id = {n.id: n for n in self.nodes}
+        refs = sorted((e for e in self.edges if e.target == scene_id and e.kind == "video"), key=lambda e: (e.order, e.id))
         return [by_id[e.source] for e in refs]
 
     def sequence(self, root: str) -> list[CanvasNode]:
@@ -132,6 +147,10 @@ class CreateProject(Mutation):
 
 
 class SaveProject(CreateProject):
+    revision: int = Field(ge=1)
+
+
+class DeleteProject(Mutation):
     revision: int = Field(ge=1)
 
 
